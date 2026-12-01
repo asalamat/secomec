@@ -1,26 +1,32 @@
-# ── Python bytecode ──────────────────────────────
+# Python bytecode
 __pycache__/
 *.py[cod]
-*.egg-info/
 
-# ── Runtime state: live DB, logs, user content (re-created at boot) ──
-data/nexora.db
-data/nexora.db-shm
-data/nexora.db-wal
+# Secrets - never committed
+.env
+.env.*
+.nexora-secrets
+data/secrets.env
+
+# Runtime state - ignore the CONTENTS, not the folder, so the .gitkeep negation
+# below is allowed to re-include the folders themselves (a folder-ignore makes
+# git never descend, and no negation could ever bring a file back)
+data/nexora.db*
 data/*.log
-data/avatars/
-data/chat-files/
-data/docs/
-data/docs-deleted/
-data/file-backups/
-data/runs/
-# keep the P46 preset-role reference library tracked as source
-!data/role-library.json
+data/voice.json
+data/avatars/*
+data/chat-files/*
+data/docs/*
+data/docs-deleted/*
+data/archive/*
+data/file-backups/*
+data/runs/*
 
-# ── Downloadable model assets (P35); fetch via the spec, do not ship ──
+# keep the (empty) folders in a fresh clone
+!data/.gitkeep
+!data/*/.gitkeep
+
+# Vendored binaries - downloaded, not source
 lib/mediapipe/
 
-# ── OS / editor noise ────────────────────────────
-.DS_Store
-Thumbs.db
-*.swp
+# Tracked on purpose: dashboard.html (spec) and data/role-library.json (load-bearing)

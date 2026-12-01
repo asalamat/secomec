@@ -23,7 +23,7 @@ from pathlib import Path
 import settings
 import store
 
-AVATARS_DIR = Path(os.path.expanduser("~/nexora/data")) / "avatars"
+AVATARS_DIR = Path(os.environ.get("NEXORA_DATA") or os.path.expanduser("~/nexora/data")) / "avatars"
 MAX_UPLOAD = 4 * 1024 * 1024
 
 _CONTENT_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}

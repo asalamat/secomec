@@ -10,8 +10,10 @@ import sqlite3
 import threading
 import time
 
-# Our own state lives next to the server, never inside Hermes' home.
-DB_DIR = os.path.expanduser("~/nexora/data")
+# Our own state lives next to the server, never inside Hermes' home. The dir is
+# overridable via NEXORA_DATA so a repo clone writes into ITS OWN data folder,
+# not the original's; unset, it stays the in-place folder this box uses.
+DB_DIR = os.environ.get("NEXORA_DATA") or os.path.expanduser("~/nexora/data")
 DB_PATH = os.path.join(DB_DIR, "nexora.db")
 
 _local = threading.local()

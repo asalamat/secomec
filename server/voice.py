@@ -29,7 +29,7 @@ import roster
 import settings
 import store
 
-DATA = Path(os.path.expanduser("~/nexora/data"))
+DATA = Path(os.environ.get("NEXORA_DATA") or os.path.expanduser("~/nexora/data"))
 VOICE_JSON = DATA / "voice.json"
 _VOICE_ENV_FILENAME="***"
 VOICE_ENV_FILE = DATA / _VOICE_ENV_FILENAME

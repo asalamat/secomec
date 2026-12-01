@@ -16,8 +16,8 @@ from pathlib import Path
 import roster
 import store
 
-DOCS_DIR = Path(os.path.expanduser("~/nexora/data")) / "docs"
-DELETED_DIR = Path(os.path.expanduser("~/nexora/data")) / "docs-deleted"
+DOCS_DIR = Path(os.environ.get("NEXORA_DATA") or os.path.expanduser("~/nexora/data")) / "docs"
+DELETED_DIR = Path(os.environ.get("NEXORA_DATA") or os.path.expanduser("~/nexora/data")) / "docs-deleted"
 
 # The front-matter order we write, and the keys we recognise when we read.
 _FM_ORDER = ["title", "agent", "mission", "status", "created", "updated"]

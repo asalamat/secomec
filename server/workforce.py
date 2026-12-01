@@ -26,7 +26,7 @@ import roster
 import store
 
 HERMES = roster.HERMES
-DATA = Path(os.path.expanduser("~/nexora/data"))
+DATA = Path(os.environ.get("NEXORA_DATA") or os.path.expanduser("~/nexora/data"))
 ARCHIVE = DATA / "archive"
 LIBRARY = DATA / "role-library.json"
 

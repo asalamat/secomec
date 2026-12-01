@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 HERMES = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
-BACKUPS_ROOT = Path(os.path.expanduser("~/nexora/data/file-backups"))
+BACKUPS_ROOT = Path(os.environ.get("NEXORA_DATA") or os.path.expanduser("~/nexora/data")) / "file-backups"
 
 import roster
 
