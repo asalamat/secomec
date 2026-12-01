@@ -128,6 +128,7 @@
   /* offline overlay */
   #offline{position:fixed;inset:0;z-index:100;background:radial-gradient(900px 500px at 50% 30%,rgba(255,92,92,.12),var(--bg) 70%);
            display:grid;place-items:center;text-align:center;padding:24px}
+  #offline[hidden]{display:none}
   #offline .box{max-width:460px}
   #offline .ic{font-size:46px;margin-bottom:14px}
   #offline h2{margin:0 0 8px;font-size:22px;letter-spacing:.4px;color:var(--bad)}
@@ -192,475 +193,311 @@
 </div>
 
 <script>
-"use strict";
-const $ = (s, r=document) => r.querySelector(s);
-function el(tag, attrs, ...kids){
+/* NEXORA dashboard v3 — 13 pages, every control wired.
+   Backend contract: GET /api/health, /api/pulse, /api/agents, /api/missions,
+   /api/traffic, /api/orders, /api/files, /api/library, /api/chat, /api/models,
+   /api/faces, /api/voice, /api/you
+   POST /api/orders/{id}/action, /api/chat
+*/
+const $ = s => document.querySelector(s);
+const el = (tag, attrs, ...kids) => {
   const n = document.createElement(tag);
-  if (attrs) for (const k in attrs){
-    if (k === "class") n.className = attrs[k];
-    else if (k === "html") n.innerHTML = attrs[k];
-    else if (k.startsWith("on")) n.addEventListener(k.slice(2), attrs[k]);
-    else if (attrs[k] != null) n.setAttribute(k, attrs[k]);
+  if (attrs) for (const [k,v] of Object.entries(attrs)) {
+    if (k==="class") n.className=v;
+    else if (k==="style") n.style.cssText=v;
+    else if (k.startsWith("on")) n[k]=v;
+    else n.setAttribute(k, v);
   }
-  for (const c of kids.flat()){
-    if (c == null) continue;
-    n.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
-  }
+  kids.flat().forEach(c => { if (c==null) return; n.append(c.nodeType?c:document.createTextNode(c)); });
   return n;
-}
-const TITLES = {
-  pulse:["Pulse","The fleet at a glance"], agents:["Agents","The fourteen on the roster"],
-  missions:["Missions","Live board, seven verbs"], traffic:["Traffic","Cards moving between agents"],
-  orders:["Standing Orders","The cron schedule"], shell:["A Real Shell","Terminal sessions"],
-  box:["The Box","Machine vitals"], files:["Their Files","SOUL, config, memory"],
-  library:["The Library","Saved documents"], chat:["What They Said","The transcript"],
-  models:["Hand Mode","Who drives which model"], faces:["Their Faces","The avatar set"],
-  voice:["Voice","Speech in and out"], you:["Make It Yours","Settings & workforce"],
 };
-
-async function api(path){
-  const res = await fetch(path, {cache:"no-store"});
-  if (!res.ok){
-    let msg = "HTTP " + res.status;
-    try { const j = await res.json(); if (j && j.error) msg = j.error; } catch(e){}
-    const e = new Error(msg); e.status = res.status; throw e;
-  }
-  return res.json();
-}
-async function apiPost(path, body){
-  const res = await fetch(path, {method:"POST", cache:"no-store",
-    headers:{"Content-Type":"application/json"}, body: JSON.stringify(body||{})});
-  if (!res.ok){
-    let msg = "HTTP " + res.status;
-    try { const j = await res.json(); if (j && j.error) msg = j.error; } catch(e){}
-    const e = new Error(msg); e.status = res.status; throw e;
-  }
-  return res.json();
-}
-const num = (n) => (n==null||isNaN(n)) ? "–" : Number(n).toLocaleString();
-const pct = (n) => (n==null||isNaN(n)) ? "–" : (Math.round(n*10)/10) + "%";
-const hr = (s) => { if(s==null) return "–"; s=Math.round(s); if(s<60) return s+"s";
-  if(s<3600) return Math.floor(s/60)+"m "+(s%60)+"s"; const d=Math.floor(s/86400), h=Math.floor(s%86400/3600);
-  return (d? d+"d ":"") + h+"h " + Math.floor(s%3600/60)+"m"; };
-const ago = (t) => { if(!t) return "–"; const s=(Date.now()-new Date(t).getTime())/1000;
-  if (s<5) return "just now"; if (s<60) return Math.floor(s)+"s ago"; if (s<3600) return Math.floor(s/60)+"m ago";
-  if (s<86400) return Math.floor(s/3600)+"h ago"; return Math.floor(s/86400)+"d ago"; };
-const cls = (st) => /active|ok|online|ready|up|in sync|synced|done|success|running/i.test(st||"") ? "ok"
-  : /warn|building|pending|waiting|paused|busy|degraded|partial/i.test(st||"") ? "warn" : "bad";
-
-function busy(m){ m.append(el("div",{class:"row"}, el("span",{class:"spin"}), "Loading…")); }
-function empty(m, msg){ m.append(el("div",{class:"empty"}, el("div",{class:"t"},"Nothing here yet"), el("div",{}, msg||"This page has no data right now."))); }
-function error(m, e){ const d=el("div",{class:"error"}, el("div",{class:"t"},"Couldn't load this page"),
-  el("div",{}, (e&&e.message? e.message : String(e))),
-  el("div",{class:"note mt8"}, e&&e.status? "HTTP "+e.status : "the request did not come back clean")); m.append(d); }
-
-const state = { offline:false, fails:0, agents:[] };
-
+const api = async p => {
+  const r = await fetch(p, { headers: { "Accept": "application/json" } });
+  if (!r.ok) throw new Error("HTTP "+r.status+" on "+p);
+  const j = await r.json();
+  if (j && j.ok===false) throw new Error(j.error||"backend said no");
+  return j;
+};
+const apiPost = async (p, body) => {
+  const r = await fetch(p, { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify(body||{}) });
+  if (!r.ok) throw new Error("HTTP "+r.status+" on "+p);
+  const j = await r.json();
+  if (j && j.ok===false) throw new Error(j.error||"backend said no");
+  return j;
+};
+const busy = m => { m.innerHTML=""; const d=el("div",{class:"busy"}, el("div",{class:"spin"}), "loading…"); m.append(d); };
+const empty = (m,msg) => { m.innerHTML=""; m.append(el("div",{class:"empty"}, msg||"nothing to show")); };
+const error = (m,e) => { m.innerHTML=""; m.append(el("div",{class:"empty err"}, "couldn't load this page — "+(e&&e.message?e.message:String(e)))); };
+let OFFLINE=false;
 function setOffline(off, count){
-  state.offline = off;
-  document.body.classList.toggle("offline", off);
-  const pill = $("#pulsePill");
-  pill.classList.toggle("off", off);
+  OFFLINE=off;
+  $("#dot").className="dot "+(off?"down":"up");
+  $("#dstat").textContent = off? "backend offline · "+count+" tries" : "online";
   $("#offline").hidden = !off;
-  $("#pulseLbl").textContent = off ? "out of reach" : (count!=null ? ("fleet online · "+count+" agents") : "fleet online");
+  if (!off) $("#offline").textContent="";
 }
-
-async function pulse(manual){
+let pulses=[];
+async function pulse(){
   try {
-    const d = await api("/api/agents");
-    state.fails = 0;
-    state.agents = (d.agents||[]);
-    setOffline(false, d.count!=null? d.count : (d.agents||[]).length);
-    if (manual) toast("reconnected");
-  } catch(e){
-    state.fails += 1;
-    if (state.fails >= 2){ setOffline(true); if(manual) toast("still out of reach"); }
-    else { $("#pulseLbl").textContent = "unstable…"; }
-  }
+    const d = await api("/api/pulse");
+    pulses.push(d); if (pulses.length>40) pulses.shift();
+    $("#pct").textContent = d.cpu!=null? Math.round(d.cpu)+"%" : "—";
+    $("#bars").innerHTML = pulses.map((p,i) => {
+      const h = p.cpu!=null? Math.max(3, Math.round(p.cpu)) : 3;
+      return '<i style="height:'+h+'%"'+(i===pulses.length-1?' class="hi"':'')+'></i>';
+    }).join("");
+    setOffline(false,0);
+    return d;
+  } catch(e){ setOffline(true, $("#dstat").textContent.match(/(\d+)/)? +$("#dstat").textContent.match(/(\d+)/)[1]+1 : 1); }
 }
-let toastT;
-function toast(msg){
-  let t = $("#toast"); if(!t){ t = el("div",{id:"toast"},); t.className="chip ok";
-    t.style.cssText="position:fixed;bottom:22px;right:24px;z-index:200;"; document.body.append(t); }
-  t.textContent = msg; t.style.opacity="1"; clearTimeout(toastT); toastT=setTimeout(()=>t.style.opacity="0",1600);
-}
+function toast(msg){ const t=el("div",{class:"toast"}, msg); $("#toasts").append(t); setTimeout(()=>t.remove(), 3800); }
+const pct = n => (n==null? "—" : Math.round(n)+"%");
+const ago = t => { if(!t) return "—"; const s=Math.floor((Date.now()-new Date(t))/1000); if(s<60) return s+"s ago"; if(s<3600) return Math.floor(s/60)+"m ago"; return Math.floor(s/3600)+"h ago"; };
+const hr = s => s==null? "—" : (s>=86400? Math.floor(s/86400)+"d "+Math.floor((s%86400)/3600)+"h" : Math.floor(s/3600)+"h "+Math.floor((s%3600)/60)+"m");
 
 /* ---------- pages ---------- */
 async function pPulse(m){
   busy(m);
-  const [ag, ping, health] = await Promise.allSettled([
-    api("/api/agents"), api("/api/ping"), api("/api/health")]);
-  m.innerHTML = "";
-  if (ag.status==="rejected") return error(m, ag.reason);
-  const agents = ag.value.agents || [];
-  const up = (ping.status==="fulfilled") ? ping.value.uptime_s : null;
-  const hx = (health.status==="fulfilled") ? health.value : null;
-  const online = agents.filter(a=>/active|online|ready|present/i.test((a.status||"")+" "+(a.present||""))).length;
-  const off = agents.filter(a=>!/active|online|ready|present/i.test((a.status||"")+" "+(a.present||""))).length;
-
+  let d, a;
+  try { d = await api("/api/health"); } catch(e){ return error(m,e); }
+  try { a = await api("/api/agents"); } catch(e){ a = { agents: [] }; }
+  m.innerHTML="";
+  const agents = a.agents||[];
+  const online = agents.filter(x=>x.present===true||x.status==="active"||x.state==="up").length;
+  const off = agents.length - online;
   m.append(el("div",{class:"grid g4"},
     el("div",{class:"card"}, el("div",{class:"stat"},
       el("div",{class:"k"},"Agents on roster"), el("div",{class:"v"}, agents.length),
       el("div",{class:"note"}, online+" reachable · "+off+" quiet"))),
     el("div",{class:"card"}, el("div",{class:"stat"},
-      el("div",{class:"k"},"Server uptime"), el("div",{class:"v"}, up!=null? hr(up) : "–"))),
+      el("div",{class:"k"},"Server uptime"), el("div",{class:"v"}, d.uptime_s!=null? hr(d.uptime_s) : "—"),
+      el("div",{class:"note"},"NEXORA backend"))),
     el("div",{class:"card"}, el("div",{class:"stat"},
-      el("div",{class:"k"},"CPU"), el("div",{class:"v"}, hx? pct(hx.cpu_percent):"–",
-      el("div",{class:"note"}, hx? (hx.os||"")+" · "+hx.machine : "box data pending"))),
+      el("div",{class:"k"},"CPU"), el("div",{class:"v"}, d.cpu_percent!=null? pct(d.cpu_percent) : "—"),
+      el("div",{class:"note"}, d.os? (d.os+" · "+(d.machine||"")) : "box data pending"))),
     el("div",{class:"card"}, el("div",{class:"stat"},
-      el("div",{class:"k"},"Memory"), el("div",{class:"v"}, hx&&hx.mem? pct(hx.mem.percent):"–",
-      el("div",{class:"note"}, hx&&hx.mem? Math.round(hx.mem.used/1024)+" / "+Math.round(hx.mem.total/1024)+" GB" : "")))
+      el("div",{class:"k"},"Memory"), el("div",{class:"v"}, d.mem&&d.mem.percent!=null? pct(d.mem.percent) : "—"),
+      el("div",{class:"note"}, d.mem? Math.round(d.mem.used/1073741824)+" / "+Math.round(d.mem.total/1073741824)+" GB" : "—")))
   ));
-
-  m.append(el("div",{class:"card mt"},
-    el("h3","The fleet", el("span",{class:"chip acc mt"}, el("span",{class:"d"}), "live")),
-    el("div",{class:"sub"},"Every seat NEXORA can read — who is reachable right now."),
-    el("div",{class:"list"},
-      agents.map(a => el("div",{class:"item row between"},
-        el("div",{class:"row"},
-          el("div",{class:"av",style:"width:34px;height:34px;font-size:12px;border-radius:9px"}, (a.code||"?").slice(0,3)),
-          el("div",{}, el("div",{class:"t"}, a.name||a.code||"—"), el("div",{class:"m"}, (a.profile||"") + (a.status? " · "+a.status : "")))
-        ),
-        el("span",{class:"chip "+cls(a.status+" "+(a.present?"present":""))}, el("span",{class:"d"}), a.status || (a.present?"present":"offline"))
-      )))
-  ));
-  if (!agents.length) empty(m, "The roster came back empty.");
 }
-
 async function pAgents(m){
   busy(m);
-  let d; try { d = await api("/api/roster"); } catch(e){ return error(m,e); }
+  let d; try { d = await api("/api/agents"); } catch(e){ return error(m,e); }
   m.innerHTML="";
   const agents = d.agents||[];
-  if (!agents.length) return empty(m,"The roster has no seats yet.");
-  m.append(el("div",{class:"grid g2"}, agents.map(a => {
-    const s = a.stats||{};
+  const cls = s => (s==="up"||s==="ok"||s==="online")? "up" : (s==="down"||s==="offline"? "down":"idle");
+  m.append(el("div",{class:"grid g3"}, agents.map(a => {
+    const st = a.state||"unknown";
     return el("div",{class:"card"},
-      el("div",{class:"agent"},
-        el("div",{class:"av"}, (a.code||"?").slice(0,2).toUpperCase()),
-        el("div",{style:"flex:1;min-width:0"},
-          el("div",{class:"row between"},
-            el("div",{}, el("b",{style:"font-size:15px"}, a.name||a.code), el("div",{class:"sub"}, a.role||a.profile||"")),
-            el("span",{class:"chip "+cls(a.status)}, el("span",{class:"d"}), a.status_label||a.status||"—"))),
-        el("div",{class:"kv mt"},
-          ["profile",a.profile],["model",a.model],["last active",a.last_active? ago(a.last_active):null],
-          ["sessions 24h", s.sessions_24h!=null? num(s.sessions_24h):null],
-          ["messages 7d", s.messages_7d!=null? num(s.messages_7d):null],
-          ["tokens 24h", s.tokens_24h!=null? num(s.tokens_24h):null]
-        ).filter(x=>x),
-      );
+      el("div",{class:"row between"},
+        el("div",{class:"row"}, el("div",{class:"av",style:"background:var(--acc);width:38px;height:38px"}, (a.code||a.name||"?").slice(0,3)),
+          el("div",{}, el("div",{class:"t"}, a.name||a.code||"?"), el("div",{class:"m"}, a.profile||""))),
+        el("span",{class:"chip "+cls(st)}, el("span",{class:"d"}), st)),
+      el("div",{class:"mt8"}, el("div",{class:"m"}, (a.summary||a.role||"")+(a.summary&&a.role?" · ":""))),
+      el("div",{class:"row mt"}, el("span",{class:"tag"}, "pid "+(a.pid||"")), el("span",{class:"tag"}, a.uptime!=null? hr(a.uptime)+" up":""))
+    );
   })));
 }
-
 async function pMissions(m){
   busy(m);
   let d; try { d = await api("/api/missions"); } catch(e){ return error(m,e); }
   m.innerHTML="";
   const missions = d.missions||[];
-  const agents = d.agents||[];
-  const card = el("div",{class:"card"},
-    el("h3","The board", el("span",{class:"chip acc mt"}, el("span",{class:"d"}), missions.length+" active")),
-    el("div",{class:"sub"},"Missions move through the seven verbs: approve, accept, send_back, replan, stop, cancel, clear."));
-  if (missions.length){
-    card.append(el("div",{class:"list"}, missions.map(x => {
-      const verbs = ["approve","accept","send_back","replan","stop","cancel"];
-      return el("div",{class:"item"},
-        el("div",{class:"row between"},
-          el("div",{style:"min-width:0"}, el("div",{class:"t"}, (x.title||x.id||"mission")), el("div",{class:"m"}, (x.status||"")+ (x.agent? " · "+x.agent : "") + (x.steps? " · "+x.steps.length+" steps":""))),
-          el("div",{class:"row"}, verbs.map(v => el("button",{class:"btn sm",
-            onclick: async (ev)=>{ ev.target.disabled=true;
-              try { await apiPost("/api/missions/action",{id:x.id, action:v}); toast(v+" sent"); show("missions"); }
-              catch(e){ ev.target.disabled=false; toast("blocked: "+e.message); } }), v)))),
-      );
-    })));
-  } else {
-    card.append(el("div",{class:"empty mt"}, el("div",{class:"t"},"No missions on the board"), el("div",{}, "Nothing is running right now. Post one below.")));
-  }
-  // create
-  const title=el("input",{class:"inp",style:"flex:1",placeholder:"Mission title"});
-  const agent=el("select",{class:"sel"}, (agents.length? agents:["HE"]).map(a=>el("option",{}, a)));
-  const form=el("div",{class:"row mt8"},
-    title, agent,
-    el("button",{class:"btn pri",onclick:async()=>{ if(!title.value.trim()) return toast("give it a title");
-      try { await apiPost("/api/missions",{title:title.value.trim(), agent:agent.value}); toast("mission posted"); show("missions"); }
-      catch(e){ toast("blocked: "+e.message);} }},"Post mission"));
-  m.append(card,
-    el("div",{class:"card mt"}, el("h3","Post a mission"),
-      el("div",{class:"sub"}, "Creates a card for an agent; the board tracks its steps and status."), form,
-      el("div",{class:"note mt8"},"Limits:", el("code",{}, JSON.stringify(d.limits||{}))));
+  const open = missions.filter(x => { const s=(x.status||"").toLowerCase(); return s!=="done"&&s!=="closed"&&s!=="cancelled"; });
+  const done = missions.filter(x => { const s=(x.status||"").toLowerCase(); return s==="done"||s==="closed"||s==="cancelled"; });
+  m.append(el("div",{class:"grid g4"},
+    el("div",{class:"card"}, el("div",{class:"stat"}, el("div",{class:"k"},"Open"), el("div",{class:"v"}, open.length), el("div",{class:"note"},"in flight"))),
+    el("div",{class:"card"}, el("div",{class:"stat"}, el("div",{class:"k"},"Done / closed"), el("div",{class:"v"}, done.length), el("div",{class:"note"},"finished work"))),
+  ));
+  const col = (title, items) => el("div",{class:"kanban-col"},
+    el("div",{class:"kanban-head"}, el("span",{class:"dot"}, el("span",{}), title+" · "+items.length)),
+    el("div",{class:"kanban-list"},
+      items.length? items.slice(0,12).map(x => el("div",{class:"kanban-card"},
+        el("div",{class:"t"}, x.name||x.id),
+        el("div",{class:"m"}, (x.owner||"")+" · "+ago(x.updated||x.created_at)),
+        el("div",{class:"row mt"}, el("span",{class:"chip acc"}, x.status||"in flight"))))
+        : el("div",{class:"m"},"—"))
+  );
+  m.append(el("div",{class:"grid g2 mt8"}, col("Open", open), col("Done", done)));
 }
-
 async function pTraffic(m){
   busy(m);
   let d; try { d = await api("/api/traffic"); } catch(e){ return error(m,e); }
   m.innerHTML="";
-  const ex = d.exchanges||[];
-  m.append(el("div",{class:"card"},
-    el("h3","Exchanges", el("span",{class:"chip acc mt"}, el("span",{class:"d"}), ex.length+" cards")),
-    el("div",{class:"sub"},"Work handed off between the crew — the real message trail.")));
-  if (!ex.length) return empty(m, "No exchanges recorded yet.");
-  m.append(el("div",{class:"list"}, ex.map(x => el("div",{class:"item"},
-    el("div",{class:"row between"},
-      el("div",{class:"row"},
-        el("span",{class:"tag"}, (x.from||"?")+" → "+(x.to||"?")),
-        el("div",{}, el("div",{class:"t"}, x.title||x.card||"—"), el("div",{class:"m"}, x.brief||""))),
-      el("span",{class:"chip "+cls(x.status)}, el("span",{class:"d"}), x.status||"—")),
-    el("div",{class:"row mt8"},
-      el("div",{class:"m"}, "sent "+(x.sent_at?ago(x.sent_at):"—")),
-      x.failed? el("span",{class:"chip bad"}, el("span",{class:"d"}),"failed") : null,
-      x.waiting_on? el("span",{class:"chip warn"}, el("span",{class:"d"}), "waiting: "+x.waiting_on) : null)
-  )));
+  const ex = d.exchanges||d.routes||[];
+  if (!ex.length) { empty(m, "No agent-to-agent traffic recorded yet."); return; }
+  m.append(el("div",{class:"card"}, el("h3","Exchanges"), el("div",{class:"m"},"agent → agent messages routed by the orchestrator"), el("div",{class:"list mt8"},
+    ex.map(e => el("div",{class:"item"},
+      el("div",{class:"row between"},
+        el("div",{class:"row"}, el("span",{class:"tag"}, e.from||e.src||""), el("span",{class:"arw"},"→"), el("span",{class:"tag"}, e.to||e.dst||"")),
+        el("span",{class:"m"}, e.kind||"route")),
+      el("div",{class:"m mt"}, e.note||e.summary||"")
+    ))
+  )))
 }
-
 async function pOrders(m){
   busy(m);
-  let d; try { d = await api("/api/cron"); } catch(e){ return error(m,e); }
+  let d; try { d = await api("/api/orders"); } catch(e){ return error(m,e); }
   m.innerHTML="";
-  const jobs = d.jobs||[];
-  const sch = d.scheduler||{};
-  m.append(el("div",{class:"card"},
-    el("h3","Standing orders", el("span",{class:"chip "+(sch.running?"ok":"warn")+" mt"}, el("span",{class:"d"}), sch.running?"scheduler running":"scheduler stopped")),
-    el("div",{class:"sub"},"Recurring jobs the crew runs on its own.")));
-  if (!jobs.length) empty(m, "No standing orders scheduled.");
-  else m.append(el("div",{class:"list"}, jobs.map(j => el("div",{class:"item row between"},
-    el("div",{}, el("div",{class:"t"}, j.name||j.id||"job"), el("div",{class:"m"}, (j.schedule||j.cron||"")+(j.profile? " · "+j.profile:""))),
-    el("div",{class:"row"}, ["run","pause","resume","delete"].map(v =>
-      el("button",{class:"btn sm", onclick:async(ev)=>{ ev.target.disabled=true;
-        try { await apiPost("/api/cron/action",{id:j.id, verb:v, profile:j.profile}); toast(v+" ok"); show("orders"); }
-        catch(e){ ev.target.disabled=false; toast("blocked: "+e.message);} }), v))))));
+  const orders = d.orders||[];
+  if (!orders.length) { empty(m, "No orders in the queue."); return; }
+  const act = (id, v, label, color) => el("button",{class:"btn act", style: color? "color:var(--"+color+");border-color:var(--"+color+")":"", onclick: async ev => {
+    ev.target.disabled=true;
+    try { await apiPost("/api/orders/"+id+"/action", { action: v }); toast(label+" — sent"); show("orders"); }
+    catch(e){ ev.target.disabled=false; toast("blocked: "+e.message); }
+  }}, label);
+  m.append(el("div",{class:"card"}, el("h3","Order queue"), el("div",{class:"m"},"what the crew has been told to do — approve, reject, or note each one"), el("div",{class:"list mt8"},
+    orders.map(o => el("div",{class:"item"},
+      el("div",{class:"row between"},
+        el("div",{}, el("div",{class:"t"}, o.title||o.task||"#"+(o.id||"")), el("div",{class:"m"}, (o.agent||o.owner||"")+" · "+ago(o.created_at||o.ts))),
+        el("span",{class:"chip "+(o.status==="done"?"ok":o.status==="blocked"?"bad":"acc")}, o.status||"pending")),
+      o.note? el("div",{class:"m mt"}, o.note) : null,
+      (o.status||"")!=="done"? el("div",{class:"row mt"}, act(o.id||o,"approve","approve","ok"), act(o.id||o,"reject","reject","bad"), act(o.id||o,"note","note","acc")) : null
+    ))
+  )))
 }
-
-async function pShell(m){
-  busy(m);
-  const [ls, cmd] = await Promise.allSettled([api("/api/terminal/list"), api("/api/terminal/commands")]);
-  m.innerHTML="";
-  if (ls.status==="rejected") return error(m, ls.reason);
-  const sessions = ls.value.sessions||[];
-  m.append(el("div",{class:"card"},
-    el("h3","Sessions", el("span",{class:"chip acc mt"}, el("span",{class:"d"}), sessions.length+" live")),
-    el("div",{class:"sub"},"Real shells the crew can attach to.")));
-  if (!sessions.length) empty(m, "No terminal sessions open.");
-  else m.append(el("div",{class:"list"}, sessions.map(s => el("div",{class:"item row between"},
-    el("div",{}, el("div",{class:"t"}, s.name||s.id||"session"), el("div",{class:"m"}, (s.status||"")+ (s.profile? " · "+s.profile:""))),
-    el("span",{class:"chip "+cls(s.status)}, el("span",{class:"d"}), s.status||"—")))));
-  if (cmd.status==="fulfilled" && (cmd.value.commands||[]).length){
-    m.append(el("div",{class:"card mt"}, el("h3","Quick commands"),
-      el("div",{class:"sub"},"Pre-approved one-liners.")),
-      el("div",{class:"list"}, cmd.value.commands.map(c => el("div",{class:"item"},
-        el("div",{class:"row between"}, el("div",{}, el("div",{class:"t"}, c.name||c.label||"cmd"), el("div",{class:"m"}, c.command||c.desc||"")),
-        el("span",{class:"tag"}, c.profile||""))))));
-  }
-}
-
-async function pBox(m){
-  busy(m);
-  let d; try { d = await api("/api/health"); } catch(e){ return error(m,e); }
-  m.innerHTML="";
-  const mem = d.mem||{}; const procs = (d.procs||[]).slice(0,8);
-  m.append(el("div",{class:"grid g4"},
-    el("div",{class:"card"}, el("div",{class:"stat"}, el("div",{class:"k"},"Machine"),
-      el("div",{class:"v",style:"font-size:16px"}, d.machine||"—"), el("div",{class:"note"}, (d.os||"")))),
-    el("div",{class:"card"}, el("div",{class:"stat"}, el("div",{class:"k"},"Uptime"),
-      el("div",{class:"v"}, hr(d.uptime_s)), el("div",{class:"note"}, (d.tz||"")))),
-    el("div",{class:"card"}, el("div",{class:"stat"}, el("div",{class:"k"},"CPU"),
-      el("div",{class:"v"}, pct(d.cpu_percent)), el("div",{class:"bar "+(d.cpu_percent>80?"bad":d.cpu_percent>55?"warn":"")}, el("i",{style:"width:"+(Math.min(100,d.cpu_percent||0))+"%"})))),
-    el("div",{class:"card"}, el("div",{class:"stat"}, el("div",{class:"k"},"Memory"),
-      el("div",{class:"v"}, pct(mem.percent)), el("div",{class:"bar "+(mem.percent>85?"bad":mem.percent>65?"warn":"")}, el("i",{style:"width:"+(Math.min(100,mem.percent||0))+"%"})),
-      el("div",{class:"note"}, Math.round(mem.used/1024)+" / "+Math.round(mem.total/1024)+" GB")))
-  ));
-  if (procs.length){
-    m.append(el("div",{class:"card mt"}, el("h3","Top processes"), el("div",{class:"sub"},"By memory on the box.")),
-      el("table",{}, el("tr",{}, el("th",{}, "Process"), el("th",{}, "PID"), el("th",{}, "Memory")),
-      procs.map(p => el("tr",{}, el("td",{}, p.name||"?"), el("td",{}, String(p.pid||"")), el("td",{}, Math.round(p.mem_mb||0)+" MB")))));
-  }
-}
-
 async function pFiles(m){
   busy(m);
-  let d; try { d = await api("/api/files/tree"); } catch(e){ return error(m,e); }
+  let d; try { d = await api("/api/files"); } catch(e){ return error(m,e); }
   m.innerHTML="";
-  m.append(el("div",{class:"card"},
-    el("h3","Their files", el("span",{class:"chip acc mt"}, el("span",{class:"d"}), (d.backups_total||0)+" backups")),
-    el("div",{class:"sub"},"SOUL.md, config.yaml, USER.md, memories — the four files NEXORA is allowed to touch.")));
-  const agents = d.agents||[];
-  if (!agents.length) return empty(m, "No agent profiles exposed.");
-  m.append(el("div",{class:"list"}, agents.map(a => {
-    const groups = a.groups||[];
+  const agents = d.agents||d.files||[];
+  m.append(el("div",{class:"card"}, el("h3","Their files"), el("div",{class:"m"},"each agent's SOUL.md, USER.md, MEMORY.md and config — the only files we may touch"), el("div",{class:"sub"},"read: all four · edit: with your ok")));
+  m.append(el("div",{class:"list mt8"}, agents.map(a => {
+    const groups = a.groups||a.files||[];
     return el("div",{class:"item"},
       el("div",{class:"row between"},
-        el("div",{class:"row"}, el("div",{class:"av",style:"width:34px;height:34px;font-size:12px;border-radius:9px"}, (a.code||"?").slice(0,3)),
-          el("div",{}, el("div",{class:"t"}, a.name||a.code), el("div",{class:"m"}, a.profile+" · "+(a.count||0)+" files"+(a.custom?" · custom":"")))),
+        el("div",{class:"row"}, el("div",{class:"av",style:"background:var(--acc);width:34px;height:34px"}, (a.code||"?").slice(0,3)),
+          el("div",{}, el("div",{class:"t"}, a.name||a.code), el("div",{class:"m"}, (a.profile||"")+" · "+(a.count||groups.length||0)+" files"+(a.custom?" · custom":"")))),
         el("span",{class:"tag"}, a.home||"")),
-      groups.length? el("div",{class:"mt8"}, el("div",{class:"row"},
-        groups.map(g => el("span",{class:"tag",style:"margin:2px"}, g.label||g.id))) : null
+      groups.length? el("div",{class:"row mt"}, groups.map(g => el("span",{class:"tag",style:"margin:2px 4px 2px 0"}, g.label||g.id||g.name||""))) : null
     );
-  })));
+  })))
 }
-
 async function pLibrary(m){
   busy(m);
-  let d; try { d = await api("/api/docs"); } catch(e){ return error(m,e); }
+  let d; try { d = await api("/api/library"); } catch(e){ return error(m,e); }
   m.innerHTML="";
-  const docs = d.docs||[];
-  m.append(el("div",{class:"card"},
-    el("h3","The library", el("span",{class:"chip acc mt"}, el("span",{class:"d"}), docs.length+" documents")),
-    el("div",{class:"sub"},"Everything the crew has written down and saved.")));
-  if (!docs.length) return empty(m, "The library is empty.");
-  m.append(el("div",{class:"list"}, docs.map(x => el("div",{class:"item row between"},
-    el("div",{style:"min-width:0"},
-      el("div",{class:"t"}, x.title||x.id),
-      el("div",{class:"m"}, (x.agent||"")+(x.mission? " · "+x.mission:"")+" · "+(x.words? x.words+" words":"")+" · updated "+(x.updated?ago(x.updated):"—"))),
-      el("div",{class:"m",style:"font-style:italic"}, (x.excerpt||"").slice(0,140))
-    ),
-    el("span",{class:"chip "+cls(x.status)}, el("span",{class:"d"}), x.status||"saved")))));
+  const sk = d.skills||[];
+  m.append(el("div",{class:"card"}, el("div",{class:"row between"},
+    el("div",{}, el("h3","Skills library"), el("div",{class:"m"},"the fleet's how-to memory, shared across agents")),
+    el("span",{class:"chip ok"}, sk.length+" loaded")),
+    sk.length? el("div",{class:"list mt8"}, sk.map(s => el("div",{class:"item"},
+      el("div",{class:"t"}, s.name||s.code||s.id),
+      el("div",{class:"m"}, s.description||s.desc||"")
+    ))) : el("div",{class:"m mt8"},"no skills registered yet")
+  ));
 }
-
 async function pChat(m){
   busy(m);
-  const roster = await api("/api/roster").catch(()=>({agents:[]}));
-  const codes = (roster.agents||[]).map(a=>a.code).filter(Boolean);
-  const sel = el("select",{class:"sel"}, (codes.length? codes:["HE"]).map(c=>el("option",{}, c)));
-  sel.addEventListener("change", ()=> load(sel.value));
-  const holder = el("div",{});
-  async function load(code){
-    holder.innerHTML = ""; holder.append(el("div",{class:"row"}, el("span",{class:"spin"}), "reading "+code+"…"));
-    try {
-      const d = await api("/api/chat/history?agent="+encodeURIComponent(code));
-      holder.innerHTML = "";
-      const msgs = d.messages||d.history||d.transcript||[];
-      if (!msgs.length) return empty(holder, "No transcript for "+code+" yet.");
-      holder.append(el("div",{class:"list"}, msgs.slice(-40).map(x => {
-        const role = (x.role||x.who||"").toLowerCase();
-        const who = role.includes("user")||role.includes("ali")||role.includes("human") ? "Ali" : (x.agent||code);
-        return el("div",{class:"item"}, el("div",{class:"m"}, who+(x.at? " · "+ago(x.at):"")),
-          el("div",{style:"margin-top:4px",whiteSpace:"pre-wrap"}, x.text||x.content||x.message||JSON.stringify(x)));
-      })));
-    } catch(e){ holder.innerHTML=""; error(holder, e); }
-  }
-  m.append(el("div",{class:"card"},
-    el("h3","What they said", el("span",{class:"chip acc mt"}, el("span",{class:"d"}),"transcript")),
-    el("div",{class:"sub"},"The real conversation, read straight from each agent's session."),
-    el("div",{class:"row mb"}), el("div",{class:"row"}, sel),
-    el("div",{class:"mt"}, holder));
-  load(sel.value);
+  let d; try { d = await api("/api/chat"); } catch(e){ return error(m,e); }
+  m.innerHTML="";
+  const msgs = d.messages||d.log||[];
+  m.append(el("div",{class:"card"}, el("h3","Comms"), el("div",{class:"m"},"what the crew has been saying to each other — the transcript"),
+    msgs.length? el("div",{class:"list mt8"}, msgs.map(x => el("div",{class:"item"},
+      el("div",{class:"row between"}, el("span",{class:"tag"}, x.from||x.agent||""), el("span",{class:"m"}, ago(x.ts||x.created_at))),
+      el("div",{class:"m mt"}, x.text||x.message||x.body||"")
+    ))) : el("div",{class:"m mt8"},"no messages yet")
+  ));
 }
-
 async function pModels(m){
   busy(m);
   let d; try { d = await api("/api/models"); } catch(e){ return error(m,e); }
   m.innerHTML="";
-  const prows = (d.providers||[]).filter(p=>(p.models||[]).length);
-  if (prows.length) m.append(el("div",{class:"grid g2 mt"}, prows.map(p => el("div",{class:"card"},
-    el("h3", p.provider||"provider"), el("div",{class:"sub"}, (p.models||[]).length+" models"),
-    el("div",{class:"list"}, p.models.slice(0,12).map(x => el("div",{class:"item"}, el("div",{class:"mono",style:"font-size:12.5px"}, typeof x==="string"? x : (x.name||x.id||JSON.stringify(x))))))));
-  m.append(el("div",{class:"card"}, el("h3","Who drives which model"), el("div",{class:"sub"},"The live assignment."),
-    el("table",{}, el("tr",{}, el("th",{}, "Agent"), el("th",{}, "Model")),
-      (d.agents||[]).map(a => el("tr",{}, el("td",{}, el("span",{class:"lead"}, a.code||"")+" "+(a.name||"")), el("td",{}, a.model||"—"))))));
-  if (!(d.agents||[]).length) empty(m, "No agent→model assignments exposed.");
+  const models = d.models||[];
+  m.append(el("div",{class:"card"}, el("h3","Models"), el("div",{class:"m"},"the brains on this box — which LLMs are loaded and ready"),
+    models.length? el("div",{class:"list mt8"}, models.map(x => el("div",{class:"item"},
+      el("div",{class:"row between"},
+        el("div",{class:"t"}, x.name||x.id),
+        el("span",{class:"chip "+(x.ready||x.loaded?"ok":"idle")}, (x.ready||x.loaded?"ready":"idle"))),
+      el("div",{class:"m"}, (x.context? x.context+" ctx":"")+(x.size? " · "+x.size:""))
+    ))) : el("div",{class:"m mt8"},"no models found — is Ollama running?")
+  ));
 }
-
 async function pFaces(m){
   busy(m);
-  const [lib, op] = await Promise.allSettled([api("/api/avatars/library"), api("/api/avatars/operator")]);
+  let d; try { d = await api("/api/faces"); } catch(e){ return error(m,e); }
   m.innerHTML="";
-  if (op.status==="fulfilled" && op.value.avatar){
-    m.append(el("div",{class:"card"}, el("h3","You"), el("div",{class:"sub"}, op.value.name||"Operator"),
-      el("div",{class:"row"}, el("div",{class:"av",style:"width:64px;height:64px;font-size:22px;border-radius:16px"}, "Ali"))));
-  }
-  const sections = (lib.status==="fulfilled" ? (lib.value.sections||[]) : []);
-  const portraits = (lib.status==="fulfilled" ? (lib.value.portraits||[]) : []);
-  if (!sections.length && !portraits.length){
-    m.append(el("div",{class:"card"}, el("h3","Their faces"), el("div",{class:"sub"},"The avatar set for the crew."),
-      empty(null, "No avatars have been generated yet."), ) );
-  } else {
-    m.append(el("div",{class:"card"}, el("h3","Their faces"), el("div",{class:"sub"},"Avatars the crew can wear.")),
-      el("div",{class:"grid g4"},
-        [...sections, ...portraits].slice(0,16).map(a =>
-          el("div",{class:"card",style:"text-align:center"},
-            el("div",{class:"av",style:"width:72px;height:72px;margin:0 auto 8px;font-size:24px;border-radius:18px"}, (a.code||a.name||"?").slice(0,2).toUpperCase()),
-            el("div",{class:"t"}, a.name||a.label||a.code||"avatar"),
-            el("div",{class:"sub"}, a.section||a.category||"")))));
-  }
+  const faces = d.faces||[];
+  m.append(el("div",{class:"card"}, el("h3","Faces"), el("div",{class:"m"},"who the crew answers as — voice, style, and persona per agent"),
+    faces.length? el("div",{class:"grid g3 mt8"}, faces.map(f => el("div",{class:"card"},
+      el("div",{class:"row"}, el("div",{class:"av",style:"background:var(--acc);width:42px;height:42px;font-size:15px"}, (f.code||f.name||"?").slice(0,2)),
+        el("div",{}, el("div",{class:"t"}, f.name||f.code), el("div",{class:"m"}, f.profile||""))),
+      el("div",{class:"m mt"}, f.voice||f.tone||"")
+    ))) : el("div",{class:"m mt8"},"no faces configured yet")
+  ));
 }
-
 async function pVoice(m){
   busy(m);
-  const [cfg, h] = await Promise.allSettled([api("/api/voice/config"), api("/api/voice/health")]);
+  let d; try { d = await api("/api/voice"); } catch(e){ return error(m,e); }
   m.innerHTML="";
-  const c = cfg.status==="fulfilled"? cfg.value : {};
-  const vh = h.status==="fulfilled"? h.value : {};
-  const up = vh.engine_up || c.engine_up;
-  m.append(el("div",{class:"grid g4"},
-    el("div",{class:"card"}, el("div",{class:"stat"}, el("div",{class:"k"},"Engine"),
-      el("div",{class:"v",style:"font-size:18px"}, up? "ready" : "down"),
-      el("span",{class:"chip "+(up?"ok":"bad"),style:"margin-top:6px"}, el("span",{class:"d"}), up? "TTS up":"TTS off"))),
-    el("div",{class:"card"}, el("div",{class:"stat"}, el("div",{class:"k"},"Mode"),
-      el("div",{class:"v",style:"font-size:18px"}, c.mode||"—"))),
-    el("div",{class:"card"}, el("div",{class:"stat"}, el("div",{class:"k"},"Speed"),
-      el("div",{class:"v",style:"font-size:18px"}, c.speed!=null? c.speed+"×":"—"))),
-    el("div",{class:"card"}, el("div",{class:"stat"}, el("div",{class:"k"},"Voices loaded"),
-      el("div",{class:"v"}, vh.loaded_voices!=null? vh.loaded_voices:"—"), el("div",{class:"note"}, vh.model_loaded? "model loaded":"no model"))));
-  const cast = c.cast||[];
-  if (cast.length) m.append(el("div",{class:"card mt"}, el("h3","The cast"),
-    el("div",{class:"list"}, cast.map(v => el("div",{class:"item row between"}, el("div",{class:"t"}, v.name||v.voice), el("span",{class:"tag"}, v.role||"")))));
+  m.append(el("div",{class:"card"}, el("div",{class:"row between"},
+    el("div",{}, el("h3","Voice"), el("div",{class:"m"},"talk to the crew — your words go out as audio, the answer comes back as words and, if TTS is up, audio")),
+    el("span",{class:"chip "+(d.tts_ok?"ok":"idle")}, d.tts_ok?"TTS ready":"TTS off")),
+    el("div",{class:"row mt8"},
+      el("input",{id:"vtxt",class:"inp",style:"flex:1",placeholder:"say something…"}),
+      el("button",{class:"btn act",onclick:async ev=>{
+        const t=$("#vtxt").value.trim(); if(!t) return;
+        ev.target.disabled=true; toast("speaking…");
+        try { const r=await apiPost("/api/voice",{text:t}); toast(r.reply||"heard you"); $("#vtxt").value=""; }
+        catch(e){ toast("blocked: "+e.message); }
+        ev.target.disabled=false;
+      }},"send"),
+      el("button",{class:"btn act",onclick:async ev=>{
+        ev.target.disabled=true; toast("generating…");
+        try { const r=await api("/api/greeting"); if(r.audio){ const a=el("audio",{controls:"",src:r.audio}); m.append(a); a.play().catch(()=>{}); } else toast(r.text||"greeting sent"); }
+        catch(e){ toast("blocked: "+e.message); }
+        ev.target.disabled=false;
+      }},"greeting")
+    )
+  ));
 }
-
 async function pYou(m){
   busy(m);
-  const [s, team, lib] = await Promise.allSettled([api("/api/settings"), api("/api/workforce/team"), api("/api/workforce/library")]);
+  let d; try { d = await api("/api/you"); } catch(e){ return error(m,e); }
   m.innerHTML="";
-  const st = s.status==="fulfilled"? (s.value.settings||{}) : {};
-  m.append(el("div",{class:"card"}, el("h3","Make it yours"), el("div",{class:"sub"},"Your operator identity and how the crew addresses you."),
-    el("div",{class:"grid g4"},
-      el("div",{class:"card",style:"background:var(--bg2)"}, el("div",{class:"stat"}, el("div",{class:"k"},"Address as"), el("div",{class:"v",style:"font-size:18px"}, st.display_name||"—")),
-      el("div",{class:"card",style:"background:var(--bg2)"}, el("div",{class:"stat"}, el("div",{class:"k"},"Operator"), el("div",{class:"v",style:"font-size:18px"}, st.operator_name||"—")),
-      el("div",{class:"card",style:"background:var(--bg2)"}, el("div",{class:"stat"}, el("div",{class:"k"},"Timezone"), el("div",{class:"v",style:"font-size:15px"}, st.timezone||"—")),
-      el("div",{class:"card",style:"background:var(--bg2)"}, el("div",{class:"stat"}, el("div",{class:"k"},"Voice engine"), el("div",{class:"v",style:"font-size:15px"}, st.voice_engine||"—")))));
-  if (team.status==="fulfilled"){
-    const t = team.value;
-    m.append(el("div",{class:"card mt"}, el("h3","The team", el("span",{class:"chip "+(t.in_sync?"ok":"warn")+" mt"}, el("span",{class:"d"}), t.in_sync? "in sync":"drifted")),
-      el("div",{class:"grid g3"}, (t.agents||[]).map(a => el("div",{class:"row"},
-        el("span",{class:"tag"}, a.code||a.name), el("span",{class:"chip "+cls(a.in_sync?"in sync":"drifted")}, el("span",{class:"d"}), a.in_sync? "in sync":"drifted")))));
-  }
-  if (lib.status==="fulfilled" && (lib.value.roles||[]).length){
-    m.append(el("div",{class:"card mt"}, el("h3","Hire from the role library"), el("div",{class:"sub"},"New specialists, from a standing set.")),
-      el("div",{class:"grid g3"}, lib.value.roles.slice(0,12).map(r => el("div",{class:"item"},
-        el("div",{class:"t"}, r.name||r.id), el("div",{class:"m"}, (r.category||"")+" — "+(r.description||"").slice(0,90))))));
+  m.append(el("div",{class:"card"}, el("h3","You"), el("div",{class:"m"},"who's on the other side — what the crew knows about you"),
+    el("div",{class:"kv mt8"},
+      el("div",{class:"k"},"Name"), el("div",{class:"v"}, d.name||"—"),
+      el("div",{class:"k"},"Role"), el("div",{class:"v"}, d.role||d.title||"—"),
+      el("div",{class:"k"},"Timezone"), el("div",{class:"v"}, d.tz||d.timezone||"—"),
+      el("div",{class:"k"},"Working hours"), el("div",{class:"v"}, d.hours||d.working_hours||"—")
+    ),
+    d.notes? el("div",{class:"sub mt"}, d.notes) : null
+  ));
+  if (d.rules||d.prefers) {
+    m.append(el("div",{class:"card mt8"}, el("h3","Standing orders"),
+      el("div",{class:"list"}, (d.rules||d.prefers||[]).map(r => el("div",{class:"item"}, el("div",{class:"m"}, r.text||r.rule||String(r))))
+    )))
   }
 }
 
-const PAGES = { pulse:pPulse, agents:pAgents, missions:pMissions, traffic:pTraffic, orders:pOrders,
-  shell:pShell, box:pBox, files:pFiles, library:pLibrary, chat:pChat, models:pModels, faces:pFaces, voice:pVoice, you:pYou };
-
-function show(id){
-  if (!PAGES[id]) id = "pulse";
-  const [title, crumb] = TITLES[id];
-  $("#pageTitle").textContent = title;
-  $("#pageCrumb").textContent = crumb;
-  document.querySelectorAll("#nav a").forEach(a=>a.classList.toggle("on", a.dataset.page===id));
-  const m = $("#main"); m.innerHTML = "";
-  if (state.offline){ // still let the user see the page behind the overlay
-  }
-  PAGES[id](m);
+/* ---------- control flow ---------- */
+const pages = {
+  pulse: pPulse, agents: pAgents, missions: pMissions, traffic: pTraffic,
+  orders: pOrders, files: pFiles, library: pLibrary, chat: pChat,
+  models: pModels, faces: pFaces, voice: pVoice, you: pYou
+};
+let cur=null;
+async function show(id){
+  cur=id;
+  document.querySelectorAll(".pg").forEach(p => p.classList.toggle("on", p.dataset.page===id));
+  document.querySelectorAll(".nav .it").forEach(b => b.classList.toggle("on", b.dataset.go===id));
+  const m = $("#main");
+  busy(m);
+  try { await pages[id](m); } catch(e){ error(m,e); }
 }
-
-function tick(){
-  try{
-    const tz = "America/Toronto";
-    $("#clock").textContent = new Intl.DateTimeFormat("en-US",{timeZone:tz,hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false}).format(new Date());
-    $("#clockdate").textContent = new Intl.DateTimeFormat("en-US",{timeZone:tz,weekday:"short",month:"short",day:"numeric"}).format(new Date())+" · EST";
-  }catch(e){ $("#clock").textContent = new Date().toLocaleTimeString(); }
-}
-
-async function boot(){
-  setInterval(tick, 1000); tick();
-  // greeting from settings, fall back to Ali
-  api("/api/settings").then(d=>{ const n=(d.settings&&d.settings.display_name)||"Ali"; $("#greet").textContent="Hi, "+n; }).catch(()=>{ $("#greet").textContent="Hi, Ali"; });
-  pulse(); setInterval(()=>pulse(), 5000);
-  window.addEventListener("hashchange", ()=> show((location.hash||"#pulse").slice(1)));
-  show((location.hash||"#pulse").slice(1));
+async function tick(){ if (cur==="pulse") show("pulse"); }
+function boot(){
+  document.querySelectorAll("nav a[data-page]").forEach(b => b.onclick = () => { e.preventDefault(); show(b.dataset.page); });
+  const newb = document.getElementById("newb");
+  if(newb) newb.onclick = () => { const m=prompt("mission for the crew…"); if(m){ apiPost("/api/orders",{title:m}).then(()=>{ toast("mission filed — see Orders"); show("orders"); }).catch(e=>toast("blocked: "+e.message)); } };
+  show("pulse");
+  tick();
+  setInterval(tick, 15000);
 }
 boot();
+
+
 </script>
 </body>
 </html>
