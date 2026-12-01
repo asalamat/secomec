@@ -14,6 +14,7 @@ import importlib
 import json
 import gzip
 import os
+import re
 import time
 import traceback
 import urllib.parse
@@ -76,8 +77,21 @@ class NotModified:
         self.etag = etag
 
 
+def _redact_query(s):
+    # "GET /?k=secret HTTP/1.1" -> "GET /?[REDACTED] HTTP/1.1" so a sign-in link's
+    # token never lands in the access log.
+    return re.sub(r"(\S+\s+\S*)\?(\S+)(\s+HTTP)", r"\1?[REDACTED]\3", s)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "NEXORA"
+
+    def log_message(self, fmt, *args):
+        # the default prints the request line verbatim; strip the query string
+        # before it reaches the journal (a ?k= token would sit there forever).
+        args = tuple(_redact_query(a) if isinstance(a, str) else a for a in args)
+        sys.stderr.write("%s - - [%s] %s\n"
+                         % (self.address_string(), self.log_date_time_string(), fmt % args))
 
     def do_GET(self):
         self._dispatch("GET")
@@ -102,6 +116,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method):
         split = urllib.parse.urlsplit(self.path)
+        query = {}
+        for key, vals in urllib.parse.parse_qs(split.query).items():
+            if key not in query:  # first value wins
+                query[key] = vals[0]
+        if self._gate(method, split.path, query):
+            # P43 gate answered this request (401 or the sign-in page); do not dispatch
+            return
         if method == "GET" and (split.path == "/lib" or split.path.startswith("/lib/")):
             # static assets (P35 mediapipe): served fresh, never a JSON route
             try:
@@ -125,10 +146,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "error": "no such route"})
             return
         try:
-            query = {}
-            for key, vals in urllib.parse.parse_qs(split.query).items():
-                if key not in query:  # first value wins
-                    query[key] = vals[0]
             body = self._read_body(method, split.path)
             self._reply(fn(self, query, body))
         except ApiError as e:
@@ -183,6 +200,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", result.content_type)
             self.send_header("Cache-Control", "no-cache")  # live output must never be replayed from cache
+            self._emit_auth_cookie()
             self.end_headers()
             try:
                 for chunk in result.generator:
@@ -210,6 +228,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         for key, val in (extra_headers or {}).items():
             self.send_header(key, val)
+        self._emit_auth_cookie()
         self.end_headers()
         self.wfile.write(payload)
 
@@ -219,6 +238,92 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(304)
         self.send_header("ETag", etag)
         self.end_headers()
+
+    # ---- P43 token gate ----------------------------------------------------
+    # Off by default; NEXORA_AUTH=*** arms it. One server serves page and API, so
+    # the gate covers both. /api/ping stays open for uptime checks. The token comes
+    # from NEXORA_TOKEN or a 0600 file, never the database, never a log.
+    _AUTH_COOKIE = "nexora_token"
+
+    def _gate(self, method, path, query):
+        # True means the gate already replied (401 / sign-in page); False = allow on.
+        if (os.environ.get("NEXORA_AUTH") or "").strip() != "on":
+            return False
+        if path == "/api/ping":
+            return False  # exempt, so an uptime check never goes red
+        expected = self._expected_token()
+        if not expected:
+            self._gate_deny(path)  # armed but no token configured: fail closed
+            return True
+        if self._token_matches(expected, query):
+            if query.get("k") == expected:
+                # a ?k= link is the one-tap path: plant the cookie that keeps the
+                # phone signed in (one tap, not single-use)
+                self._pending_cookie = (self._AUTH_COOKIE, expected)
+            return False
+        self._gate_deny(path)
+        return True
+
+    def _expected_token(self):
+        tok = (os.environ.get("NEXORA_TOKEN") or "").strip()
+        if tok:
+            return tok
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name in (".nexora-secrets",):
+            pth = os.path.abspath(os.path.join(here, os.pardir, name))
+            try:
+                with open(pth, "r", encoding="utf-8") as f:
+                    tok = f.read().strip()
+            except OSError:
+                continue
+            if tok:
+                return tok
+        return ""
+
+    def _token_matches(self, expected, query):
+        if (self.headers.get("X-Auth-Token") or "").strip() == expected:
+            return True
+        m = re.match(r"Bearer\s+(.+)", self.headers.get("Authorization") or "")
+        if m and m.group(1).strip() == expected:
+            return True
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == self._AUTH_COOKIE and v.strip() == expected:
+                return True
+        return query.get("k") == expected
+
+    def _gate_deny(self, path):
+        # the page (a browser) gets a sign-in form; anything else gets JSON 401
+        if path in ("/", "/index.html"):
+            self._serve_signin()
+        else:
+            self._send_json(401, {"ok": False, "error": "authentication required"})
+
+    def _serve_signin(self):
+        page = (
+            "<!doctype html><html><head><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>NEXORA · Sign in</title>"
+            "<style>body{font:15px/1.5 system-ui,sans-serif;background:#0b0e14;color:#e6e9f0;"
+            "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}"
+            "form{background:#141925;padding:28px 32px;border-radius:12px;box-shadow:0 8px 30px #0008}"
+            "h1{margin:0 0 4px;font-size:20px}p{margin:0 0 18px;color:#9aa4b8;font-size:13px}"
+            "input{padding:10px 12px;width:240px;border:1px solid #2a3245;border-radius:8px;"
+            "background:#0b0e14;color:#e6e9f0}button{padding:10px 18px;margin-left:8px;border:0;"
+            "border-radius:8px;background:#5b8cff;color:#fff;font-weight:600;cursor:pointer}</style>"
+            "</head><body><form method=get action=/><h1>NEXORA</h1>"
+            "<p>Authentication required. Enter your token, or use your sign-in link.</p>"
+            "<div><input name=k placeholder='token' autocomplete=off required>"
+            "<button type=submit>Sign in</button></div></form></body></html>"
+        )
+        self._send_json_like(200, page.encode(), "text/html; charset=utf-8",
+                             {"Cache-Control": "no-store"})
+
+    def _emit_auth_cookie(self):
+        pending = getattr(self, "_pending_cookie", None)
+        if pending:
+            self.send_header("Set-Cookie", "%s=%s; HttpOnly; SameSite=Lax; Path=/" % pending)
+            self._pending_cookie = None
 
 
 @route("GET", "/api/ping")

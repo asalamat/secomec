@@ -29,4 +29,8 @@ data/runs/*
 # Vendored binaries - downloaded, not source
 lib/mediapipe/
 
+# Proof/test scaffolding (throwaway harnesses, not deliverables)
+server/_proof_launcher.py
+server/_hdr_probe.py
+
 # Tracked on purpose: dashboard.html (spec) and data/role-library.json (load-bearing)
