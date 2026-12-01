@@ -1,0 +1,26 @@
+# ── Python bytecode ──────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# ── Runtime state: live DB, logs, user content (re-created at boot) ──
+data/nexora.db
+data/nexora.db-shm
+data/nexora.db-wal
+data/*.log
+data/avatars/
+data/chat-files/
+data/docs/
+data/docs-deleted/
+data/file-backups/
+data/runs/
+# keep the P46 preset-role reference library tracked as source
+!data/role-library.json
+
+# ── Downloadable model assets (P35); fetch via the spec, do not ship ──
+lib/mediapipe/
+
+# ── OS / editor noise ────────────────────────────
+.DS_Store
+Thumbs.db
+*.swp
