@@ -1,0 +1,83 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>NEXORA workflow</title>
+<style>
+  body{margin:0;background:#101114;color:#e8e8ea;font:15px/1.5 system-ui,sans-serif}
+  main{max-width:1180px;margin:0 auto;padding:28px 24px 48px}
+  h1{font-size:24px;margin:0 0 4px} h2{font-size:18px;margin:36px 0 6px} p{color:#a9acb4;margin:0 0 14px;max-width:900px}
+  svg{width:100%;height:auto;background:#16181d;border:1px solid #2a2d35;border-radius:10px}
+  text{font-family:system-ui,sans-serif;fill:#e8e8ea} .s{font-size:12px;fill:#a9acb4} .t{font-size:14px;font-weight:600} .n{font-size:12px;font-weight:700;fill:#101114}
+  .box{fill:#1e2128;stroke:#3a3e48;stroke-width:1.5} .you{fill:#2a2118;stroke:#ff7a3d} .agent{fill:#162226;stroke:#38b2c8} .gate{fill:#1f1b2b;stroke:#9b82e8} .ok{fill:#17261c;stroke:#4cc16f}
+  .dot{fill:#ff7a3d} .line{stroke:#7b808c;stroke-width:1.6;fill:none} .dash{stroke:#7b808c;stroke-width:1.4;fill:none;stroke-dasharray:5 4} .wall{stroke:#e5534b;stroke-width:3;stroke-dasharray:8 6}
+</style>
+<main>
+<h1>How NEXORA works</h1>
+<p>Two pictures: what happens to a task from the moment you type it, and how companies stay separate from each other.</p>
+
+<h2>1. A task, step by step (a mission)</h2>
+<p>Agents hand work to each other through cards on a board, not by chatting directly. Each card says who does it and which earlier card it waits for. You approve before anything starts and you review before anything is final.</p>
+<svg viewBox="0 0 1130 520" role="img" aria-label="Mission flow">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#7b808c"/></marker></defs>
+
+  <rect class="box you" x="20" y="40" width="190" height="86" rx="10"/><circle class="dot" cx="42" cy="62" r="11"/><text class="n" x="38" y="66">1</text>
+  <text class="t" x="62" y="67">You</text><text class="s" x="36" y="92">Type an objective in</text><text class="s" x="36" y="108">Missions (company picked)</text>
+
+  <rect class="box agent" x="270" y="40" width="190" height="86" rx="10"/><circle class="dot" cx="292" cy="62" r="11"/><text class="n" x="288" y="66">2</text>
+  <text class="t" x="312" y="67">Lead agent plans</text><text class="s" x="286" y="92">Splits it into steps, picks the</text><text class="s" x="286" y="108">agent for each, sets the order</text>
+
+  <rect class="box you" x="520" y="40" width="190" height="86" rx="10"/><circle class="dot" cx="542" cy="62" r="11"/><text class="n" x="538" y="66">3</text>
+  <text class="t" x="562" y="67">You approve</text><text class="s" x="536" y="92">Nothing runs until you say so.</text><text class="s" x="536" y="108">Edit or cancel here instead.</text>
+
+  <rect class="box gate" x="770" y="40" width="190" height="86" rx="10"/><circle class="dot" cx="792" cy="62" r="11"/><text class="n" x="788" y="66">4</text>
+  <text class="t" x="812" y="67">Board gets cards</text><text class="s" x="786" y="92">One card per step, linked:</text><text class="s" x="786" y="108">"Drafting waits for Research"</text>
+
+  <path class="line" marker-end="url(#a)" d="M210 83H268"/><path class="line" marker-end="url(#a)" d="M460 83H518"/><path class="line" marker-end="url(#a)" d="M710 83H768"/>
+  <path class="line" marker-end="url(#a)" d="M865 126V190"/>
+
+  <rect class="box gate" x="770" y="192" width="190" height="86" rx="10"/><circle class="dot" cx="792" cy="214" r="11"/><text class="n" x="788" y="218">5</text>
+  <text class="t" x="812" y="219">Gateway dispatches</text><text class="s" x="786" y="244">The company's own gateway</text><text class="s" x="786" y="260">starts every card that is ready</text>
+
+  <rect class="box agent" x="470" y="192" width="200" height="86" rx="10"/><circle class="dot" cx="492" cy="214" r="11"/><text class="n" x="488" y="218">6</text>
+  <text class="t" x="512" y="219">Legal Research</text><text class="s" x="486" y="244">Works the first card, writes</text><text class="s" x="486" y="260">its result onto the card</text>
+
+  <rect class="box agent" x="170" y="192" width="200" height="86" rx="10"/><circle class="dot" cx="192" cy="214" r="11"/><text class="n" x="188" y="218">7</text>
+  <text class="t" x="212" y="219">Legal Drafting</text><text class="s" x="186" y="244">Starts when Research is done,</text><text class="s" x="186" y="260">reads its result, writes a DRAFT</text>
+
+  <path class="line" marker-end="url(#a)" d="M770 235H672"/><path class="line" marker-end="url(#a)" d="M470 235H372"/>
+  <text class="s" x="675" y="226">hand-off</text><text class="s" x="375" y="226">hand-off</text>
+
+  <path class="line" marker-end="url(#a)" d="M270 278V350"/>
+  <rect class="box ok" x="170" y="352" width="240" height="86" rx="10"/><circle class="dot" cx="192" cy="374" r="11"/><text class="n" x="188" y="378">8</text>
+  <text class="t" x="212" y="379">Report to you</text><text class="s" x="186" y="404">All steps done: you read it, accept</text><text class="s" x="186" y="420">it, or send it back with a note</text>
+
+  <path class="line" marker-end="url(#a)" d="M410 395H520"/>
+  <rect class="box" x="522" y="352" width="240" height="86" rx="10"/><text class="t" x="540" y="384">Mission note saved</text><text class="s" x="540" y="406">Written to the company's notes folder</text><text class="s" x="540" y="422">so it can be found a week later</text>
+
+  <rect class="box" x="810" y="352" width="300" height="140" rx="10" style="stroke-dasharray:6 4"/>
+  <text class="t" x="828" y="382">Safety rails (law firm)</text>
+  <text class="s" x="828" y="406">• Agents prepare, a lawyer approves</text><text class="s" x="828" y="424">• Everything is marked DRAFT</text>
+  <text class="s" x="828" y="442">• Nothing is sent, filed or booked</text><text class="s" x="828" y="460">   by an agent on its own</text>
+  <text class="s" x="828" y="478">• No invented cases or citations</text>
+</svg>
+
+<h2>2. Companies stay separate</h2>
+<p>The picker in the header chooses a company. Every page, agent, memory and customer you see belongs to that one company. Nothing crosses the red line.</p>
+<svg viewBox="0 0 1130 400" role="img" aria-label="Company isolation">
+  <rect class="box you" x="440" y="14" width="250" height="56" rx="10"/><text class="t" x="465" y="40">Company picker (header)</text><text class="s" x="465" y="58">Switching reloads every open tab</text>
+  <path class="line" marker-end="url(#a)" d="M470 70L250 120"/><path class="line" marker-end="url(#a)" d="M660 70L880 120"/>
+
+  <g><rect class="box" x="30" y="120" width="440" height="260" rx="12"/><text class="t" x="52" y="150">Company A: Main</text>
+    <rect class="box agent" x="52" y="168" width="196" height="88" rx="8"/><text class="t" x="66" y="192">Agent home</text><text class="s" x="66" y="212">SOUL, memory, skills,</text><text class="s" x="66" y="228">sessions, board, cron</text>
+    <rect class="box" x="262" y="168" width="188" height="88" rx="8"/><text class="t" x="276" y="192">Database</text><text class="s" x="276" y="212">customers, missions,</text><text class="s" x="276" y="228">chat, documents</text>
+    <rect class="box" x="52" y="270" width="196" height="88" rx="8"/><text class="t" x="66" y="294">Notes folder</text><text class="s" x="66" y="314">Obsidian vault the agents</text><text class="s" x="66" y="330">read and write</text>
+    <rect class="box gate" x="262" y="270" width="188" height="88" rx="8"/><text class="t" x="276" y="294">Gateway</text><text class="s" x="276" y="314">runs the board, Telegram,</text><text class="s" x="276" y="330">email for this company</text></g>
+
+  <path class="wall" d="M565 100V380"/><text class="s" x="505" y="392" style="fill:#e5534b">nothing crosses</text>
+
+  <g><rect class="box" x="660" y="120" width="440" height="260" rx="12"/><text class="t" x="682" y="150">Company B: Lawfirm</text>
+    <rect class="box agent" x="682" y="168" width="196" height="88" rx="8"/><text class="t" x="696" y="192">Agent home</text><text class="s" x="696" y="212">its own 9 agents and</text><text class="s" x="696" y="228">their own memory</text>
+    <rect class="box" x="892" y="168" width="188" height="88" rx="8"/><text class="t" x="906" y="192">Database</text><text class="s" x="906" y="212">its own clients</text><text class="s" x="906" y="228">and missions</text>
+    <rect class="box" x="682" y="270" width="196" height="88" rx="8"/><text class="t" x="696" y="294">Notes folder</text><text class="s" x="696" y="314">its own vault</text><text class="s" x="696" y="330">(a different path)</text>
+    <rect class="box gate" x="892" y="270" width="188" height="88" rx="8"/><text class="t" x="906" y="294">Gateway</text><text class="s" x="906" y="314">its own, started</text><text class="s" x="906" y="330">separately</text></g>
+</svg>
+</main>

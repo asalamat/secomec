@@ -1,166 +1,131 @@
-"""GET /api/cron  and  POST /api/cron/action
-
-Reads each seat's cron/jobs.json (an object with a "jobs" key) and flattens the
-nested schedule out into plain fields. The expression lives at schedule.expr
-with schedule.kind and schedule.display beside it; english is the expression as
-a sentence and is handed back exactly as written whenever it cannot be read
-confidently.
-
-The scheduler's heartbeat is <home>/cron/ticker_heartbeat, one bare epoch
-float; the daemon is alive while it is under 300 seconds old. Actions (run,
-pause, resume, delete) go through the hermes CLI for that seat; delete is the
-"remove" verb. Read-side is read-only; a seat with no jobs.json simply has none.
-"""
-from __future__ import annotations
-
+"""Standing orders: every seat's scheduled jobs, flattened onto the names the page reads."""
 import json
-import os
 import re
-import subprocess
-from pathlib import Path
+import time
+from datetime import datetime
 
-HERMES = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
-
+import hermesctl
 import roster
-from chat import _find_hermes
+import store
 
-_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_ACTIONS = {"run": "run", "pause": "pause", "resume": "resume", "delete": "remove"}
-_HB_MAX_S = 300
-
-
-def _seats():
-    r = roster.roster()
-    out = []
-    for a in r.get("agents", []):
-        out.append((a.get("code"), a.get("name"), a.get("profile")))
-    return out
+ACTIONS = {"run": "run", "pause": "pause", "resume": "resume", "delete": "remove"}  # for CRON the verb is remove
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+ALIVE_S = 300
+_DOW = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
 
-def _home(profile):
-    return HERMES if profile == "default" else HERMES / "profiles" / profile
-
-
-def _jobs_for(profile):
-    p = _home(profile) / "cron" / "jobs.json"
-    if not p.is_file():
-        return []
+def _ts(v):
+    if v is None or v == "":
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    jobs = data.get("jobs") if isinstance(data, dict) else data
-    if not isinstance(jobs, list):
-        return []
-    out = []
-    for j in jobs:
-        if not isinstance(j, dict):
-            continue
-        sched = j.get("schedule") if isinstance(j.get("schedule"), dict) else {}
-        expr = j.get("expr") or sched.get("expr")
-        english = j.get("english") or sched.get("display") or expr
-        out.append({
-            "id": j.get("id"),
-            "name": j.get("name"),
-            "model": j.get("model"),
-            "expr": expr,
-            "english": english,
-            "live": j.get("live"),
-            "next_run_at": j.get("next_run_at") or sched.get("next_run_at"),
-            "last_run_at": j.get("last_run_at"),
-            "last_status": j.get("last_status"),
-            "last_error": j.get("last_error"),
-            "runs": j.get("runs"),
-            "deliver": j.get("deliver"),
-            "paused_reason": j.get("paused_reason"),
-            "prompt": j.get("prompt"),
-        })
-    return out
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
-def _scheduler():
-    hb = HERMES / "cron" / "ticker_heartbeat"
-    if not hb.is_file():
-        return {"running": False, "heartbeat_s": None}
-    import time
+def english(expr):
+    """A sentence for a cron expression, or the expression as written whenever it
+    cannot be read confidently: a wrong sentence about when a job fires is worse
+    than the raw form."""
+    if not isinstance(expr, str):
+        return expr or ""
+    f = expr.split()
+    if len(f) != 5:
+        return expr
+    mi, h, dom, mon, dow = f
+    num = lambda s: s.isdigit()
+    if f == ["*"] * 5:
+        return "Every minute"
+    if re.fullmatch(r"\*/\d+", mi) and f[1:] == ["*"] * 4:
+        return "Every %s minutes" % mi[2:]
+    if num(mi) and h == "*" and f[2:] == ["*"] * 3:
+        return "Every hour at minute %s" % mi if mi != "0" else "Every hour on the hour"
+    if num(mi) and num(h) and int(mi) < 60 and int(h) < 24:
+        at = "%02d:%02d" % (int(h), int(mi))
+        if dom == mon == dow == "*":
+            return "Every day at " + at
+        if dom == mon == "*" and num(dow) and int(dow) <= 7:
+            return "Every %s at %s" % (_DOW[int(dow) % 7], at)
+        if dom == mon == "*" and dow == "1-5":
+            return "Every weekday at " + at
+        if num(dom) and mon == "*" and dow == "*":
+            return "On day %s of every month at %s" % (dom, at)
+    return expr
+
+
+def heartbeat():
+    """~/.hermes/cron/ticker_heartbeat holds an epoch float (newer versions add a pid after it).
+    ticker_last_success beside it looks identical and is not the same thing."""
     try:
-        ts = float(hb.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
+        raw = (roster.HERMES / "cron" / "ticker_heartbeat").read_text().split()
+        age = time.time() - float(raw[0])
+        return {"running": age < ALIVE_S, "heartbeat_s": int(age)}
+    except (OSError, ValueError, IndexError):
         return {"running": False, "heartbeat_s": None}
-    now = time.time()
-    age = max(0, int(now - ts))
-    return {"running": (now - ts) < _HB_MAX_S, "heartbeat_s": age}
 
 
-def _run_cli(profile, args, timeout=120):
-    bin_path = _find_hermes()
-    if not bin_path:
-        raise ApiError(500, "hermes binary not found")
-    cmd = [bin_path] + list(args)
-    if profile and profile != "default":
-        cmd = [bin_path, "-p", profile] + list(args)
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(HERMES))
+def _jobs_of(profile):
+    path = roster._home(profile) / "cron" / "jobs.json"
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []  # missing or half written is an empty list, never an exception
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    if isinstance(jobs, dict):
+        jobs = [{**v, "id": v.get("id") or k} for k, v in jobs.items() if isinstance(v, dict)]
+    return [j for j in (jobs or []) if isinstance(j, dict)]
+
+
+def _flatten(job, agent):
+    sched = job.get("schedule") if isinstance(job.get("schedule"), dict) else {"expr": job.get("schedule")}
+    expr = sched.get("expr") or sched.get("display") or ""
+    paused = job.get("state") == "paused" or bool(job.get("paused_at"))
+    rep = job.get("repeat") if isinstance(job.get("repeat"), dict) else {}
+    return {"id": str(job.get("id", "")), "name": job.get("name") or job.get("id"),
+            "agent": agent["code"], "agent_name": agent["name"], "model": job.get("model") or agent["model"],
+            "expr": expr, "english": sched.get("display") if sched.get("kind") not in ("cron", None) and sched.get("display") else english(expr),
+            # live is a boolean the page counts; without it every job reads as held.
+            "live": bool(job.get("enabled", True)) and not paused and job.get("state") != "completed",
+            "next_run_at": _ts(job.get("next_run_at")), "last_run_at": _ts(job.get("last_run_at")),
+            "last_status": job.get("last_status"), "last_error": job.get("last_error"),
+            "runs": rep.get("completed", 0), "deliver": job.get("deliver"),
+            "paused_reason": job.get("paused_reason"), "prompt": job.get("prompt") or ""}
+
+
+def jobs():
+    out = []
+    for a in roster.roster()["agents"]:
+        out += [_flatten(j, a) for j in _jobs_of(a["profile"])]
+    return out
 
 
 def register(route, ApiError):
     @route("GET", "/api/cron")
-    def cron_list(req, query, body):
-        jobs = []
-        for code, name, profile in _seats():
-            for j in _jobs_for(profile):
-                j2 = dict(j)
-                j2["agent"] = code
-                j2["agent_name"] = name
-                jobs.append(j2)
-        jobs.sort(key=lambda x: (x.get("next_run_at") or "", x.get("agent") or ""))
-        return {"ok": True, "jobs": jobs, "scheduler": _scheduler()}
+    def get_cron(req, query, body):
+        return {"jobs": jobs(), "scheduler": heartbeat()}
 
     @route("POST", "/api/cron/action")
     def cron_action(req, query, body):
-        b = body or {}
-        code = b.get("agent")
-        job_id = str(b.get("id") or "").strip()
-        action = str(b.get("action") or "").strip()
-
-        if action not in _ACTIONS:
-            raise ApiError(400, "action must be one of: run, pause, resume, delete")
-        if not _ID.match(job_id):
-            raise ApiError(400, "id must be 1-64 letters, digits, _ or -")
-
-        seat = None
-        for c, n, p in _seats():
-            if c == code:
-                seat = (c, n, p)
-                break
-        if seat is None:
-            raise ApiError(404, "no such seat: %s" % code)
-        _, seat_name, profile = seat
-
-        # the job must exist in THIS seat's store
-        if job_id not in {j["id"] for j in _jobs_for(profile)}:
-            raise ApiError(404, "no such cron job %s for seat %s" % (job_id, code))
-
+        action, jid, code = body.get("action"), body.get("id"), body.get("agent")
+        if action not in ACTIONS:
+            raise ApiError(400, "action must be one of: " + ", ".join(ACTIONS))
+        if not isinstance(jid, str) or not ID_RE.match(jid):
+            raise ApiError(400, "Invalid job id")
+        agent = roster.by_code(code) if isinstance(code, str) else None
+        if not agent:
+            raise ApiError(400, "agent must be a real seat")
+        if jid not in {str(j.get("id")) for j in _jobs_of(agent["profile"])}:
+            raise ApiError(404, "That job is not in %s's schedule" % agent["short"])
         try:
-            r = _run_cli(profile, [_ACTIONS[action], job_id])
-        except subprocess.TimeoutExpired:
-            raise ApiError(504, "hermes cron %s timed out" % action)
-        except (OSError, ValueError) as e:
-            raise ApiError(500, "could not run hermes cron: %s" % e)
-
-        out_text = (r.stdout or "").strip()
-        parsed = None
-        if out_text:
-            try:
-                parsed = json.loads(out_text)
-            except ValueError:
-                parsed = None
-        detail = parsed if parsed is not None else {
-            "exit": r.returncode,
-            "stdout": out_text,
-            "stderr": (r.stderr or "").strip(),
-        }
-        if r.returncode != 0:
-            raise ApiError(500, "hermes cron %s failed" % action)
-        if action == "run":
-            return {"ok": True, "agent": code, "job": job_id, "action": "run", "result": "asked for"}
-        return {"ok": True, "agent": code, "job": job_id, "action": action, "result": detail}
+            rc, out, err = hermesctl.run(["cron", ACTIONS[action], jid], profile=agent["profile"])
+        except hermesctl.CtlError as e:
+            raise ApiError(500, str(e))
+        if rc != 0:
+            raise ApiError(500, (err or out).strip()[-300:] or "hermes cron failed")
+        store.audit("operator", "cron." + action, {"agent": code, "id": jid})
+        # Depending on the version, run either fires now or marks the job for the
+        # next tick, and the exit code cannot tell which: so this is "asked for",
+        # and the page watches last_run_at until it moves.
+        return {"asked": True, "action": action, "id": jid}

@@ -1,213 +1,116 @@
-"""GET /api/models, POST /api/models/assign
-
-For each provider the crew's config.yaml files name, run Hermes' own Python
-on hermes_cli.models.provider_model_ids(provider) and cache the result ten
-minutes. Assign writes model.default into that agent's config.yaml through
-the same backed-up, yaml-validated write the files module uses, refusing any
-model the provider does not offer.
-"""
-from __future__ import annotations
-
+"""Models: what each provider the crew uses actually offers, asked of Hermes itself."""
 import glob
 import json
-import os
 import re
 import subprocess
-import sys
+import threading
 import time
+from pathlib import Path
 
+import company
 import files
 import roster
+import store
 
-_CACHE_TTL = 600  # ten minutes, per the spec
-_cache: dict = {}
+CACHE_S = 600
+_caches = {}  # company slug -> {"at", "val", "key"}
+_lock = threading.Lock()
+_py = {}  # company slug -> interpreter path
 
-
-# ---- locating Hermes' own Python ------------------------------------------
-
-def _hermes_python():
-    """Return (python_exe, pythonpath, cwd) for the bundled interpreter."""
-    pf = os.environ.get("PROGRAMFILES") or "C:/Program Files"
-    cands = sorted(glob.glob(os.path.join(pf, "WindowsApps", "NousResearchInc.HermesAgent_*")))
-    for c in cands:
-        if "x64" not in c:
-            continue
-        payload = os.path.join(c, "app", "resources", "agent-payload")
-        tools = os.path.join(payload, "tools")
-        if not os.path.isdir(tools):
-            continue
-        for d in sorted(os.listdir(tools)):
-            if d.startswith("python-"):
-                base = os.path.join(tools, d, "python.exe")
-                if os.path.exists(base):
-                    venv_sp = os.path.join(payload, "venv", "Lib", "site-packages")
-                    ha = os.path.join(payload, "hermes-agent")
-                    pp = os.pathsep.join(p for p in (ha, venv_sp) if os.path.isdir(p))
-                    return base, pp, payload
-    # no bundled interpreter found; fall back to the running interpreter
-    return sys.executable, "", os.getcwd()
-
-
-def _run_provider_model_ids(provider):
-    basepy, pp, cwd = _hermes_python()
-    code = (
-        "import json; from hermes_cli.models import provider_model_ids; "
-        "print(json.dumps(provider_model_ids(%r)))"
-    ) % provider
-    env = dict(os.environ)
-    if pp:
-        env["PYTHONPATH"] = pp
-    r = subprocess.run(
-        [basepy, "-c", code],
-        capture_output=True, text=True, cwd=cwd or None, env=env, timeout=90,
-    )
-    if r.returncode != 0:
-        raise RuntimeError((r.stderr or "").strip()[-300:] or "provider_model_ids failed")
-    return json.loads((r.stdout or "[]").strip())
-
-
-def _config_models(profile, provider):
-    """Fallback list straight from the config's own providers.<p>.models."""
-    cfg = files._home(profile) / "config.yaml"
-    if not cfg.is_file():
-        return []
-    txt = cfg.read_text(encoding="utf-8", errors="replace")
-    m = re.search(
-        r"^(\s*)%s:\s*\n((?:\s+.+\n?|\s*\n?)*?)\s*\n" % re.escape(provider), txt, re.M
-    )
-    out = []
-    if m:
-        for line in m.group(2).splitlines():
-            mm = re.match(r"^\s*-\s*(\S+)", line)
-            if mm:
-                out.append(mm.group(1))
-    return out
-
-
-def _models_for(profile, provider):
-    now = time.time()
-    hit = _cache.get(provider)
-    if hit and now - hit[0] < _CACHE_TTL:
-        return hit[1]
+_SCRIPT = r"""
+import sys, json
+sys.path.insert(0, %r)
+from hermes_cli.models import provider_model_ids
+out = {}
+for p in json.loads(sys.stdin.read()):
     try:
-        models = _run_provider_model_ids(provider)
-    except Exception:
-        models = _config_models(profile, provider)
-    _cache[provider] = (now, models)
-    return models
+        out[p] = {"models": list(provider_model_ids(p))}
+    except Exception as e:
+        out[p] = {"models": [], "error": repr(e)[:200]}
+print("@@" + json.dumps(out))
+"""
 
 
-# ---- read the agent's config ----------------------------------------------
-
-def _cfg_field(profile, key):
-    cfg = files._home(profile) / "config.yaml"
-    if not cfg.is_file():
-        return None
-    txt = cfg.read_text(encoding="utf-8", errors="replace")
-    m = re.search(r"^\s*%s:\s*(\S+)" % re.escape(key), txt, re.M)
-    if m:
-        return m.group(1).strip().strip("'\"")
-    return None
-
-
-# Bound in register(); _set_model_default raises it from module scope.
-_ApiError = None
-
-
-def _set_model_default(text, new_default):
-    """Rewrite the top-level model: block's default: key, preserving everything else."""
-    lines = text.splitlines()
+def provider_of(profile):
+    """model.provider, scanned out of config.yaml rather than parsed."""
     in_model = False
-    for i, line in enumerate(lines):
-        indent = len(line) - len(line.lstrip())
-        if indent == 0:
-            key = line.split(":", 1)[0].strip()
-            in_model = (key == "model")
+    for line in roster._read(roster._home(profile) / "config.yaml").splitlines():
+        if re.match(r"^model\s*:\s*$", line):
+            in_model = True
             continue
-        if in_model and line.lstrip().startswith("default:"):
-            pad = line[:len(line) - len(line.lstrip())]
-            lines[i] = "%sdefault: %s" % (pad, new_default)
-            out = "\n".join(lines)
-            return out + ("\n" if text.endswith("\n") else "")
-    # no default key under model: — insert one right after the model: line
-    for i, line in enumerate(lines):
-        if line.strip() == "model:":
-            lines.insert(i + 1, "  default: %s" % new_default)
-            out = "\n".join(lines)
-            return out + ("\n" if text.endswith("\n") else "")
-    raise _ApiError(400, "config.yaml has no model: block to assign into")
+        if in_model:
+            if line.strip() and not line[0].isspace() and not line.startswith("#"):
+                break
+            m = re.match(r"^\s+provider\s*:\s*[\"']?([A-Za-z0-9_.-]+)", line)
+            if m:
+                return m.group(1)
+    return ""
+
+
+def _interpreters():
+    if _py.get(company.current_slug()):
+        return [_py[company.current_slug()]]
+    # Hermes keeps its dependencies in a venv under installs/; there can be
+    # several generations, so try each until one can import hermes_cli.
+    return sorted(glob.glob(str(roster.HERMES / "installs" / "*" / "environments" / "*" / "venv" / "bin" / "python3")))
+
+
+def _ask_hermes(providers):
+    last = "no Hermes interpreter was found under %s/installs" % roster.HERMES
+    for py in _interpreters():
+        try:
+            p = subprocess.run([py, "-I", "-c", _SCRIPT % str(roster.HERMES / "hermes-agent")],
+                               input=json.dumps(providers), capture_output=True, text=True, timeout=90,
+                               env={"HERMES_HOME": str(roster.HERMES), "PATH": "/usr/bin:/bin", "HOME": str(Path.home())})
+        except subprocess.TimeoutExpired:
+            last = "listing models timed out"
+            continue
+        line = next((l for l in p.stdout.splitlines() if l.startswith("@@")), None)
+        if line:
+            _py[company.current_slug()] = py
+            return json.loads(line[2:])
+        last = (p.stderr or p.stdout).strip()[-200:]
+    return {pr: {"models": [], "error": last} for pr in providers}
+
+
+def catalogue(force=False):
+    agents = roster.roster()["agents"]
+    per_agent = [(a, provider_of(a["profile"])) for a in agents]
+    providers = sorted({p for _, p in per_agent if p})
+    with _lock:
+        _cache = _caches.setdefault(company.current_slug(), {"at": 0.0, "val": {}, "key": None})
+        if (not force and _cache["key"] == providers and time.time() - _cache["at"] < CACHE_S):
+            data = _cache["val"]
+        else:
+            data = _ask_hermes(providers) if providers else {}
+            _cache.update(at=time.time(), val=data, key=providers)
+    return {"providers": [{"provider": p, "models": data.get(p, {}).get("models", []),
+                           **({"error": data[p]["error"]} if data.get(p, {}).get("error") else {})}
+                          for p in providers],
+            "agents": [{"code": a["code"], "name": a["name"], "model": a["model"], "provider": p} for a, p in per_agent]}
 
 
 def register(route, ApiError):
-    global _ApiError
-    _ApiError = ApiError
-
     @route("GET", "/api/models")
-    def models(req, query, body):
-        agents = roster.roster().get("agents", [])
-        provider_order = []
-        agent_rows = []
-        for a in agents:
-            profile = a.get("profile", "default")
-            provider = _cfg_field(profile, "provider")
-            if provider and provider not in provider_order:
-                provider_order.append(provider)
-            agent_rows.append({
-                "code": a.get("code"),
-                "name": a.get("name"),
-                "model": _cfg_field(profile, "default"),
-                "provider": provider,
-            })
-
-        providers = []
-        for p in provider_order:
-            profile = next(
-                (a.get("profile", "default") for a in agents
-                 if _cfg_field(a.get("profile", "default"), "provider") == p),
-                "default",
-            )
-            providers.append({"provider": p, "models": _models_for(profile, p)})
-
-        return {"ok": True, "providers": providers, "agents": agent_rows}
+    def get_models(req, query, body):
+        return catalogue(force=query.get("force") == "1")
 
     @route("POST", "/api/models/assign")
     def assign(req, query, body):
-        b = body or {}
-        code = b.get("agent")
-        model = b.get("model")
-        if not code or not model:
-            raise ApiError(400, "agent and model are required")
-
-        profile, cfg = files._guard(code, "config.yaml")
-        if not cfg.is_file():
-            raise ApiError(404, "no config.yaml for agent %s" % code)
-
-        provider = _cfg_field(profile, "provider")
-        offered = _models_for(profile, provider) if provider else []
+        code, model = body.get("agent"), body.get("model")
+        if not isinstance(model, str) or not re.match(r"^[A-Za-z0-9_.:/+@-]{1,120}$", model):
+            raise ApiError(400, "model must be a model name")
+        a = roster.by_code(code) if isinstance(code, str) else None
+        if not a:
+            raise ApiError(404, "No such agent")
+        prov = provider_of(a["profile"])
+        offered = next((p["models"] for p in catalogue()["providers"] if p["provider"] == prov), [])
         if model not in offered:
-            raise ApiError(
-                400,
-                "model %s is not offered by provider %s" % (model, provider),
-            )
-
-        newtext = _set_model_default(cfg.read_text(encoding="utf-8", errors="replace"), model)
-        err = files._yaml_ok(newtext)
-        if err:
-            raise ApiError(400, err)
-
-        backup = files._backup(profile, "config.yaml", cfg)
-        cfg.write_text(newtext, encoding="utf-8")
-
-        # touch SOUL.md so the agent's next turn starts a new session
-        soul = files._home(profile) / "SOUL.md"
-        if soul.is_file():
-            os.utime(soul)
-
-        return {
-            "ok": True,
-            "agent": code,
-            "provider": provider,
-            "model": model,
-            "config": str(cfg),
-            "backup": str(backup),
-        }
+            raise ApiError(400, "%s does not offer %r" % (prov or "that agent's provider", model))
+        try:
+            files.set_model(a["profile"], model)
+        except files.FileError as e:
+            raise ApiError(400, str(e))
+        store.audit("operator", "models.assign", {"agent": code, "model": model})
+        roster.invalidate()
+        return {"agent": code, "model": model}

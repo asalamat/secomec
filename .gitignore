@@ -13,6 +13,8 @@ data/secrets.env
 # git never descend, and no negation could ever bring a file back)
 data/nexora.db*
 data/*.log
+data/agent-health.log.*
+data/team-sync.json
 data/voice.json
 data/avatars/*
 data/chat-files/*

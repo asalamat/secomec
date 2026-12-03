@@ -1,502 +1,359 @@
-#!/usr/bin/env python3
-# A real shell behind SSE. The architecture is fixed, not implied:
-#
-#   ONE reader thread per session owns the pty master and writes into a 64 KB
-#   ring buffer; streams read the ring, never the fd.
-#
-# Anything else loses output written while no tab is connected, and two tabs
-# race for the same bytes. Every chunk gets a monotonic sequence number, which
-# is the SSE event id; Last-Event-ID replays from there, and a chunk that has
-# fallen off the ring is reported as a gap rather than papered over.
-#
-# pty.fork / os.killpg / TIOCSWINSZ are POSIX. This module also has to IMPORT
-# on hosts without them, so the pty pieces are guarded behind POSIX: there the
-# shell routes run for real; elsewhere they answer with a clear 501 instead of
-# faking a shell. The ring, the SSE framing and the quick commands are pure
-# Python and work everywhere.
+"""A real shell in the browser.
 
+One reader thread per session owns the pty master and writes into a ring buffer.
+Streams read the ring, never the fd: anything else loses output written while no
+tab is connected, and makes two tabs race for the same bytes.
+"""
 import base64
 import errno
+import getpass
 import json
 import os
+import re
+import secrets
+import select
+import shutil
 import signal
+import socket
 import struct
+import sys
 import threading
 import time
-import uuid
+import warnings
+from collections import deque
+from pathlib import Path
 
+import company
 import store
 
-try:
-    import pty
+if os.name == "posix":
     import fcntl
+    import pty
     import termios
-    POSIX = True
-except ImportError:
-    POSIX = False
 
-# server.py is the only module with Stream; it is loaded as __main__ (see the
-# sys.modules pin there), so `import server` resolves to that one object. The
-# fallback only ever exists in a test harness that imports this module alone.
-try:
-    import server
-    Stream = server.Stream
-except Exception:  # pragma: no cover - standalone test import only
-    class Stream:
-        def __init__(self, generator, content_type):
-            self.generator = generator
-            self.content_type = content_type
-
-DATA_DIR = store.DB_DIR
-COMMANDS_PATH = os.path.join(DATA_DIR, "quick-commands.json")
-
-RING_BYTES = 64 * 1024    # the ring holds 64 KB per session
-IDLE_LIMIT = 3600         # close a session nobody has touched in an hour
-HEARTBEAT_S = 15          # SSE comment heartbeat: idle is not a dead proxy
-RUNTIMES = ("shell", "bash", "python", "node")
-MAX_COMMANDS = 30
-LABEL_MAX = 40
-COMMAND_MAX = 500
-
-_sessions = {}            # id -> session dict
-_sessions_lock = threading.Lock()
-_commands_lock = threading.Lock()
-_janitor_started = False
-
-ApiError = None           # bound by register()
+RING_BYTES = 64 * 1024
+HEARTBEAT_S = 15
+IDLE_CLOSE_S = 3600
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+QUICK = store.DATA / "quick-commands.json"
+_sessions = {}
+_guard = threading.Lock()
 
 
-def _now():
-    return time.time()
-
-
-# ------------------------------------------------------------ ring buffer
-class Ring:
-    """64 KB of (seq, bytes) chunks, oldest first, seq strictly monotonic."""
-
-    def __init__(self, capacity=RING_BYTES):
-        self.capacity = capacity
-        self.chunks = []          # list of [seq, bytes]
-        self.size = 0
-        self.first_seq = None
-        self.last_seq = None
-        self._lock = threading.Lock()
-
-    def append(self, data):
-        if not data:
-            return None
-        with self._lock:
-            self.last_seq = (self.last_seq or 0) + 1
-            if self.first_seq is None:
-                self.first_seq = self.last_seq
-            self.chunks.append([self.last_seq, bytes(data)])
-            self.size += len(data)
-            # Evict oldest first until back under the limit, always keeping the
-            # newest chunk (a single oversized chunk is kept whole, never split).
-            while self.size > self.capacity and len(self.chunks) > 1:
-                old_seq, old = self.chunks.pop(0)
-                self.size -= len(old)
-                self.first_seq = old_seq + 1
-            return self.last_seq
-
-    def snapshot_after(self, after_seq):
-        # (gap, gap_n, [(seq, bytes) with seq > after_seq, in order])
-        # gap means some chunk the client never saw has fallen off the ring.
-        with self._lock:
-            gap = False
-            gap_n = 0
-            if (self.first_seq is not None and after_seq is not None
-                    and after_seq + 1 < self.first_seq):
-                gap = True
-                gap_n = self.first_seq - after_seq - 1
-            out = [(seq, data) for seq, data in self.chunks if seq > after_seq]
-            return gap, gap_n, out
-
-
-# ------------------------------------------------------------ helpers
-def _open_session(body):
-    runtime = body.get("runtime")
-    if runtime not in RUNTIMES:
-        raise ApiError(400, "runtime must be one of: " + ", ".join(RUNTIMES))
-    try:
-        cols = int(body.get("cols") or 80)
-        rows = int(body.get("rows") or 24)
-    except (TypeError, ValueError):
-        raise ApiError(400, "cols and rows must be integers")
-    if cols < 1 or rows < 1:
-        raise ApiError(400, "cols and rows must be positive")
-
-    # If the page names a live session, reuse it (resumed: true).
-    sid = body.get("id")
-    if sid:
-        with _sessions_lock:
-            existing = _sessions.get(sid)
-        if existing and not existing["exited"]:
-            existing["last_active"] = _now()
-            return existing, True
-        if existing:  # exited: clear the tombstone before forking a fresh one
-            _close_session(existing)
-
-    if not POSIX:
-        raise ApiError(501, "terminal needs a POSIX pty; this host has none")
-
-    pid, master_fd = pty.fork()
-    if pid == 0:
-        # Child: stdin/stdout/stderr are already the slave pty (pty.fork set
-        # up the controlling terminal). TERM must be 256-color or xterm.js
-        # renders no colour at all.
-        os.environ["TERM"] = "xterm-256color"
-        try:
-            os.execvp(_runtime_cmd(runtime)[0], _runtime_cmd(runtime))
-        except Exception:
-            os._exit(127)
-
-    # Parent: we own the master fd and the child pid.
-    sid = sid or uuid.uuid4().hex[:12]
-    sess = {
-        "id": sid,
-        "pid": pid,
-        "fd": master_fd,
-        "runtime": runtime,
-        "cols": cols,
-        "rows": rows,
-        "ring": Ring(),
-        "cond": threading.Condition(),
-        "created_at": _now(),
-        "last_active": _now(),
-        "exited": False,
-        "closed": False,
-        "user": os.environ.get("USER") or os.environ.get("USERNAME") or "",
-        "host": os.uname().nodename,
-    }
-    with _sessions_lock:
-        _sessions[sid] = sess
-    threading.Thread(target=_reader, args=(sess,), name="term-%s" % sid, daemon=True).start()
-    _resize(sess, cols, rows)
-    return sess, False
-
-
-def _runtime_cmd(runtime):
-    # A login shell, per the spec; the REPLs start interactive.
+def _interpreter(runtime):
+    """argv for a runtime. Everything else is a 400 before anything is forked."""
+    if os.name == "nt":
+        if runtime == "shell":
+            shell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+            return [shell, "-NoLogo"] if shell else None
+        if runtime == "bash":
+            tools = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "hermes/tools"
+            git_bash = next(iter(sorted(tools.glob("git-*/bin/bash.exe"), reverse=True)), None)
+            bash = str(git_bash) if git_bash else shutil.which("bash.exe")
+            return [bash, "-l"] if bash else None
+        if runtime == "python":
+            return [sys.executable, "-q"]
+        if runtime == "node":
+            node = shutil.which("node.exe")
+            return [node] if node else None
+        return None
+    shell = os.environ.get("SHELL") or "/bin/bash"
+    if runtime == "shell":
+        return [shell, "-l"]
     if runtime == "bash":
         return ["/bin/bash", "-l"]
-    if runtime == "shell":
-        return [os.environ.get("SHELL") or "/bin/bash", "-l"]
     if runtime == "python":
-        return ["python3", "-i"]
+        return [shutil.which("python3") or "python3", "-q"]
     if runtime == "node":
-        return ["node", "-i"]
-    raise ApiError(400, "unknown runtime: %s" % runtime)
+        found = shutil.which("node") or next(iter(sorted(Path.home().glob(".hermes/tools/node-*/bin/node"))), None)
+        return [str(found)] if found else None
+    return None
 
 
-def _reader(sess):
-    # This thread owns the pty master. os.read here raising EIO is the shell
-    # dying - the normal end of a pty read - so it is the exit path, not an
-    # error worth logging as one.
-    fd = sess["fd"]
-    ring = sess["ring"]
-    try:
+class Session:
+    def __init__(self, sid, runtime, argv, cols, rows):
+        self.id, self.runtime = sid, runtime
+        self.company = company.current_slug()
+        self.cols, self.rows = cols, rows
+        self.created = self.last_stream = time.time()
+        self.ring = deque()
+        self.ring_size = 0
+        self.seq = 0
+        self.cond = threading.Condition()
+        self.alive = True
+        self.exit_code = None
+        env = dict(company.env(), TERM="xterm-256color", COLORTERM="truecolor",  # no TERM, no colour in xterm.js
+                   COLUMNS=str(cols), LINES=str(rows))
+        self.windows = None
+        if os.name == "nt":
+            from terminal_windows import WindowsTerminal
+
+            self.windows = WindowsTerminal(argv, Path.home(), env, cols, rows)
+            self.pid, self.fd = self.windows.pid, self.windows.output_fd
+            threading.Thread(target=self._reader, daemon=True, name="pty-" + sid).start()
+            self.windows.start_waiter()
+            return
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # fork in a threaded process: the child only ever execs
+            # pty.fork(), not os.fork() plus openpty: otherwise the shell has no
+            # controlling terminal and job control is silently off.
+            pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.chdir(Path.home())
+                os.execvpe(argv[0], argv, env)
+            finally:
+                os._exit(127)
+        self.pid, self.fd = pid, fd
+        self.resize(cols, rows)
+        threading.Thread(target=self._reader, daemon=True, name="pty-" + sid).start()
+
+    def _reader(self):
         while True:
             try:
-                data = os.read(fd, 4096)
-            except OSError as e:
-                if e.errno == errno.EIO:
+                if self.windows is None and not select.select([self.fd], [], [], 1.0)[0]:
+                    continue
+                data = os.read(self.fd, 4096)
+                if not data:
                     break
-                raise
-            if not data:
+            except OSError as e:
+                # EIO is the normal end of a shell when the child exits, not an error.
+                if e.errno not in (errno.EIO, errno.EBADF, errno.EPIPE):
+                    import traceback
+                    traceback.print_exc()
                 break
-            ring.append(data)
-            with sess["cond"]:
-                sess["cond"].notify_all()
-    finally:
-        sess["exited"] = True
-        _reap(sess)
+            with self.cond:
+                self.seq += 1
+                self.ring.append((self.seq, data))
+                self.ring_size += len(data)
+                while self.ring_size > RING_BYTES and len(self.ring) > 1:
+                    self.ring_size -= len(self.ring.popleft()[1])
+                self.cond.notify_all()
+        if self.windows:
+            self.exit_code = self.windows.finish_reading()
+        else:
+            self._reap()
+        with self.cond:
+            self.alive = False
+            self.cond.notify_all()
+
+    def _reap(self):
+        """waitpid every child, or zombies collect for the life of the process."""
+        for _ in range(50):
+            try:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid:
+                self.exit_code = os.waitstatus_to_exitcode(status)
+                return
+            time.sleep(0.1)
+        self.kill()
+
+    def write(self, data):
+        view = memoryview(data)
+        while view:  # os.write to a pty can be short; loop or a long paste arrives half typed
+            try:
+                n = self.windows.write(view) if self.windows else os.write(self.fd, view)
+            except BlockingIOError:
+                select.select([], [self.fd], [], 1.0)
+                continue
+            view = view[n:]
+
+    def resize(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        if self.windows:
+            self.windows.resize(cols, rows)
+            return
         try:
-            os.close(fd)
+            fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         except OSError:
             pass
-        with sess["cond"]:
-            sess["cond"].notify_all()
 
-
-def _reap(sess):
-    # Reaping is two jobs; this one makes sure we do not collect a zombie for
-    # the life of the process.
-    if not POSIX:
-        return
-    if sess.get("reaped"):
-        return
-    sess["reaped"] = True
-    try:
-        os.waitpid(sess["pid"], 0)
-    except (ChildProcessError, OSError):
-        pass  # already reaped, or not a child of this process
-
-
-def _resize(sess, cols, rows):
-    if not POSIX:
-        return
-    try:
-        fcntl.ioctl(sess["fd"], termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-    except (OSError, ValueError):
-        pass  # a resize on a closed/dead pty is a race, not a fault
-    sess["cols"] = cols
-    sess["rows"] = rows
-
-
-def _input_write(sess, data):
-    if not POSIX:
-        raise ApiError(501, "terminal needs a POSIX pty; this host has none")
-    view = data if isinstance(data, (bytes, bytearray)) else str(data).encode()
-    sent = 0
-    while sent < len(view):
-        try:
-            n = os.write(sess["fd"], view[sent:sent + 65536])
-        except OSError as e:
-            if e.errno == errno.EIO:
-                raise ApiError(410, "the shell has already exited")
-            raise ApiError(500, "write to the shell failed")
-        if n <= 0:
-            break
-        sent += n
-    sess["last_active"] = _now()
-
-
-def _gone(pid):
-    try:
-        os.kill(pid, 0)
-        return False
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        return False
-
-
-def _close_session(sess):
-    # End the session: signal the process GROUP, not the pid, or the shell's
-    # own children outlive it. SIGHUP, then SIGTERM, then SIGKILL.
-    if sess.get("closed"):
-        return
-    sess["closed"] = True
-    pid = sess["pid"]
-    if POSIX:
-        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGKILL):
-            if _gone(pid):
-                break
+    def kill(self):
+        """Signal the process GROUP, not the pid, or the shell's own children outlive it."""
+        if self.windows:
+            self.windows.close()
+            return
+        for sig, wait in ((signal.SIGHUP, 0.4), (signal.SIGTERM, 0.4), (signal.SIGKILL, 0.2)):
             try:
-                pgid = os.getpgid(pid)
-                os.killpg(pgid, sig)
-            except (ProcessLookupError, PermissionError, OSError):
+                os.killpg(self.pid, sig)
+            except (ProcessLookupError, PermissionError):
                 break
-            if sig is signal.SIGKILL:
+            time.sleep(wait)
+            try:
+                if os.waitpid(self.pid, os.WNOHANG)[0]:
+                    break
+            except ChildProcessError:
                 break
-            time.sleep(0.5)
-    sess["exited"] = True
-    _reap(sess)
-    try:
-        os.close(sess["fd"])
-    except OSError:
-        pass
-    with _sessions_lock:
-        _sessions.pop(sess["id"], None)
-    with sess["cond"]:
-        sess["cond"].notify_all()
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+    def frames(self, last_id):
+        """SSE frames. No event name on data frames: the page uses es.onmessage,
+        which never fires for a named event."""
+        want = (last_id or 0) + 1
+        sent_gap = False
+        while True:
+            with self.cond:
+                first = self.ring[0][0] if self.ring else self.seq + 1
+                if want < first and not sent_gap and last_id is not None:
+                    sent_gap = True
+                    yield "event: gap\ndata: %s\n\n" % json.dumps({"dropped": first - want})
+                    want = first
+                chunks = [(s, d) for s, d in self.ring if s >= want]
+                if not chunks and not self.alive:
+                    yield "event: exit\ndata: %s\n\n" % json.dumps({"code": self.exit_code})
+                    return
+                if not chunks:
+                    if not self.cond.wait(HEARTBEAT_S):
+                        yield ": hb\n\n"  # an idle shell must not look like a dead proxy
+                    continue
+            self.last_stream = time.time()
+            for s, d in chunks:
+                yield "id: %d\ndata: %s\n\n" % (s, base64.b64encode(d).decode())
+                want = s + 1
+
+    def info(self):
+        return {"id": self.id, "pid": self.pid, "runtime": self.runtime, "user": getpass.getuser(),
+                "host": socket.gethostname(), "home": str(Path.home()), "cols": self.cols, "rows": self.rows,
+                "alive": self.alive, "created": self.created}
 
 
-def _janitor():
-    # The second reaping job: close sessions nobody has streamed from in an
-    # hour, and give any exited session left in the table a reap.
+def _reaper():
     while True:
         time.sleep(30)
         now = time.time()
-        stale = []
-        with _sessions_lock:
-            for s in _sessions.values():
-                if not s.get("exited") and now - s.get("last_active", now) > IDLE_LIMIT:
-                    stale.append(s)
-        for s in stale:
-            _close_session(s)
-        with _sessions_lock:
-            for s in _sessions.values():
-                if s.get("exited"):
-                    _reap(s)
+        with _guard:
+            items = list(_sessions.items())
+        for sid, s in items:
+            if not s.alive and now - s.last_stream > 60:
+                with _guard:
+                    _sessions.pop(sid, None)
+            elif s.alive and now - s.last_stream > IDLE_CLOSE_S:
+                # Nobody has streamed from this in an hour.
+                s.kill()
+                with _guard:
+                    _sessions.pop(sid, None)
 
 
-def _get_session(sid):
-    if not sid:
-        raise ApiError(400, "need an id")
-    with _sessions_lock:
-        s = _sessions.get(sid)
-    if s is None:
-        raise ApiError(404, "no such session")
-    return s
+def _quick():
+    try:
+        return [c for c in json.loads(QUICK.read_text()) if isinstance(c, dict)]
+    except (OSError, ValueError):
+        return []
 
 
-# ------------------------------------------------------------ SSE framing
-def _sse(seq, b64):
-    # No event name: the page reads with EventSource.onmessage, which never
-    # fires for a named event. The id IS the sequence number.
-    return ("id: %d\ndata: %s\n\n" % (seq, b64)).encode()
+def register(route, ApiError):
+    from server import Stream
+    threading.Thread(target=_reaper, daemon=True, name="pty-reaper").start()
 
+    def get(sid):
+        s = _sessions.get(sid) if isinstance(sid, str) else None
+        if not s or s.company != company.current_slug():
+            raise ApiError(404, "No such terminal session")
+        return s
 
-def _sse_named(event, payload):
-    return ("event: %s\ndata: %s\n\n" % (event, json.dumps(payload))).encode()
-
-
-def _stream_gen(sess, last_id):
-    ring = sess["ring"]
-    after = last_id if last_id is not None else 0
-    gap, gap_n, replay = ring.snapshot_after(after)
-    if gap and last_id is not None:
-        # A reconnecting tab whose position fell off the ring: say how much was
-        # dropped rather than pretending it is still there. A fresh tab (no
-        # Last-Event-ID) simply gets whatever the ring still holds.
-        yield _sse_named("gap", {"dropped": gap_n, "last_seen": last_id})
-    sent = after
-    for seq, data in replay:
-        yield _sse(seq, base64.b64encode(data).decode())
-        sent = seq
-    last_yield = time.time()
-    while True:
-        with sess["cond"]:
-            while not sess["exited"]:
-                if ring.snapshot_after(sent)[2]:
-                    break
-                if time.time() - last_yield >= HEARTBEAT_S:
-                    break
-                sess["cond"].wait(timeout=1.0)
-        new = ring.snapshot_after(sent)[2]
-        if new:
-            for seq, data in new:
-                yield _sse(seq, base64.b64encode(data).decode())
-                sent = seq
-            last_yield = time.time()
-            continue
-        if sess["exited"]:
-            break
-        yield b": hb\n\n"      # comment heartbeat
-        last_yield = time.time()
-    yield _sse_named("exit", {"id": sess["id"]})
-
-
-# ------------------------------------------------------------ quick commands
-def _load_commands():
-    if os.path.exists(COMMANDS_PATH):
-        with open(COMMANDS_PATH, encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, list):
-            return data
-    return []
-
-
-def _save_commands(lst):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    tmp = COMMANDS_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(lst, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, COMMANDS_PATH)
-
-
-# ------------------------------------------------------------ routes
-def register(route, ApiErrorCls):
-    global ApiError
-    ApiError = ApiErrorCls
+    def dim(v, default, lo, hi):
+        try:
+            return max(lo, min(hi, int(v)))
+        except (TypeError, ValueError):
+            return default
 
     @route("POST", "/api/terminal/open")
-    def open_session(req, query, body):
-        sess, resumed = _open_session(body or {})
-        return {"ok": True, "resumed": resumed, "session": {
-            "id": sess["id"], "pid": sess["pid"], "user": sess["user"], "host": sess["host"]}}
+    def open_(req, query, body):
+        if os.name not in ("posix", "nt"):
+            raise ApiError(501, "An interactive terminal is unavailable on this platform")
+        runtime = body.get("runtime", "shell")
+        argv = _interpreter(runtime)
+        if runtime not in ("shell", "bash", "python", "node"):
+            raise ApiError(400, "runtime must be one of: shell, bash, python, node")
+        if argv is None:
+            raise ApiError(400, "%s is not installed on this machine" % runtime)
+        sid = body.get("id")
+        if sid is not None and not (isinstance(sid, str) and ID_RE.match(sid)):
+            raise ApiError(400, "Invalid session id")
+        cols, rows = dim(body.get("cols"), 80, 20, 500), dim(body.get("rows"), 24, 5, 200)
+        with _guard:
+            s = _sessions.get(sid) if sid else None
+            if s and s.alive and s.company == company.current_slug():
+                s.resize(cols, rows)
+                return {"resumed": True, "session": s.info()}
+            try:
+                s = Session(secrets.token_hex(8), runtime, argv, cols, rows)
+            except OSError as exc:
+                raise ApiError(503, f"Could not start the terminal: {exc}") from exc
+            _sessions[s.id] = s
+        return {"resumed": False, "session": s.info()}
 
     @route("GET", "/api/terminal/stream")
     def stream(req, query, body):
-        sess = _get_session(query.get("id"))
-        last_id = None
-        le = req.headers.get("Last-Event-ID") if hasattr(req, "headers") else None
-        if le:
-            try:
-                last_id = int(le)
-            except ValueError:
-                last_id = None
-        sess["last_active"] = _now()
-        return Stream(_stream_gen(sess, last_id), "text/event-stream")
+        s = get(query.get("id"))
+        last = req.headers.get("Last-Event-ID")
+        try:
+            last = int(last) if last is not None else None
+        except ValueError:
+            last = None
+        return Stream(s.frames(last))
 
     @route("POST", "/api/terminal/input")
-    def terminal_input(req, query, body):
-        body = body or {}
-        sess = _get_session(body.get("id"))
-        if body.get("data") is None:
-            raise ApiError(400, "need data")
-        _input_write(sess, body["data"])
-        return {"ok": True, "written": True}
+    def input_(req, query, body):
+        s = get(body.get("id"))
+        data = body.get("data")
+        if not isinstance(data, str):
+            raise ApiError(400, "data must be text")
+        if not s.alive:
+            raise ApiError(410, "That session has ended")
+        try:
+            s.write(data.encode())
+        except BrokenPipeError:
+            raise ApiError(410, "That session has ended") from None
+        return {}
 
     @route("POST", "/api/terminal/resize")
-    def terminal_resize(req, query, body):
-        body = body or {}
-        sess = _get_session(body.get("id"))
-        try:
-            cols = int(body.get("cols") or sess["cols"])
-            rows = int(body.get("rows") or sess["rows"])
-        except (TypeError, ValueError):
-            raise ApiError(400, "cols and rows must be integers")
-        if cols < 1 or rows < 1:
-            raise ApiError(400, "cols and rows must be positive")
-        _resize(sess, cols, rows)
-        return {"ok": True, "cols": cols, "rows": rows}
+    def resize(req, query, body):
+        s = get(body.get("id"))
+        s.resize(dim(body.get("cols"), s.cols, 20, 500), dim(body.get("rows"), s.rows, 5, 200))
+        return {}
 
     @route("POST", "/api/terminal/close")
-    def terminal_close(req, query, body):
-        sess = _get_session((body or {}).get("id"))
-        _close_session(sess)
-        return {"ok": True, "closed": True}
+    def close(req, query, body):
+        s = get(body.get("id"))
+        s.kill()
+        with _guard:
+            _sessions.pop(s.id, None)
+        return {}
 
     @route("GET", "/api/terminal/list")
-    def terminal_list(req, query, body):
-        with _sessions_lock:
-            out = [{
-                "id": s["id"], "pid": s["pid"], "runtime": s["runtime"],
-                "user": s["user"], "host": s["host"],
-                "cols": s["cols"], "rows": s["rows"],
-                "created_at": s["created_at"],
-                "ring_bytes": s["ring"].size,
-                "exited": s["exited"],
-            } for s in _sessions.values()]
-        return {"ok": True, "sessions": out, "count": len(out)}
+    def list_(req, query, body):
+        slug = company.current_slug()
+        with _guard:
+            return {"sessions": [s.info() for s in _sessions.values() if s.company == slug]}
 
     @route("GET", "/api/terminal/commands")
     def commands_get(req, query, body):
-        with _commands_lock:
-            lst = _load_commands()
-        return {"ok": True, "commands": lst, "count": len(lst)}
+        return {"commands": _quick()}
 
     @route("POST", "/api/terminal/commands")
     def commands_post(req, query, body):
-        body = body or {}
-        with _commands_lock:
-            lst = _load_commands()
-            if "remove" in body:
-                idx = body["remove"]
-                if not isinstance(idx, int) or idx < 0 or idx >= len(lst):
-                    raise ApiError(404, "no command at that id")
-                lst.pop(idx)
-                _save_commands(lst)
-                return {"ok": True, "removed": True, "count": len(lst)}
-            label = body.get("label")
-            command = body.get("command")
-            if not label or not command:
-                raise ApiError(400, "need label and command")
-            if len(label) > LABEL_MAX:
-                raise ApiError(400, "label is %d chars, max %d" % (len(label), LABEL_MAX))
-            if len(command) > COMMAND_MAX:
-                raise ApiError(400, "command is %d chars, max %d" % (len(command), COMMAND_MAX))
-            if len(lst) >= MAX_COMMANDS:
-                raise ApiError(400, "at most %d commands" % MAX_COMMANDS)
-            item = {"id": len(lst), "label": label, "command": command}
-            lst.append(item)
-            _save_commands(lst)
-            return {"ok": True, "added": True, "count": len(lst), "command": item}
-
-    global _janitor_started
-    if not _janitor_started:
-        _janitor_started = True
-        threading.Thread(target=_janitor, name="term-janitor", daemon=True).start()
+        cmds = _quick()
+        if body.get("remove") is not None:
+            cmds = [c for c in cmds if c.get("id") != body["remove"]]
+        else:
+            label, command = body.get("label"), body.get("command")
+            if not isinstance(label, str) or not isinstance(command, str) or not label.strip() or not command.strip():
+                raise ApiError(400, "label and command are required")
+            if "\n" in label or "\n" in command or "\r" in command:
+                raise ApiError(400, "One line each")
+            if len(label) > 40:
+                raise ApiError(400, "label is limited to 40 characters")
+            if len(command) > 500:
+                raise ApiError(400, "command is limited to 500 characters")
+            if len(cmds) >= 30:
+                raise ApiError(400, "At most 30 quick commands")
+            cmds.append({"id": secrets.token_hex(4), "label": label.strip(), "command": command.strip()})
+        QUICK.parent.mkdir(parents=True, exist_ok=True)
+        QUICK.write_text(json.dumps(cmds, indent=1))
+        return {"commands": cmds}

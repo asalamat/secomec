@@ -1,187 +1,91 @@
-"""settings.py — the four settings the page shows under Settings.
-
-The set is closed on purpose: timezone, display_name, voice_engine, and
-the read-only operator_name. A POST changes only the keys it names; an
-unknown key is a 400, not a silent ignore, because the page would
-otherwise believe it saved what it sent.
-
-operator_name is the name the crew calls the operator. It belongs in
-the crew's own files, so this module reads it from the HOST install —
-memories/USER.md first, then SOUL.md — and falls back to the system
-user store.py already seeded. Whatever is found overrides the
-fallback, so there is one answer and not two.
-"""
-
-import glob
-import os
+"""Who is running this: the operator's display name, timezone and voice engine."""
 import re
-from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import roster
 import store
 
-# Same host resolution as roster.py: $HERMES_HOME when set, ~/.hermes
-# otherwise — the two modules must never disagree about whose files
-# these are.
-HERMES = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+KEYS = ("display_name", "operator_name", "timezone", "voice_engine", "auto_approve_missions")
+WRITABLE = ("display_name", "timezone", "voice_engine", "auto_approve_missions")
+ENGINES = ("local", "studio", "both")
 
-# The three keys a POST may change...
-WRITABLE = ("timezone", "display_name", "voice_engine")
-# ...and the one that is named here so a POST gets "read-only" instead
-# of the more confusing "unknown setting".
-READ_ONLY = ("operator_name",)
-VOICE_ENGINES = ("local", "studio", "both")
-
-# The dashboard header is built for a first name; over this length
-# overflows it on every page, so the excess is rejected with the limit
-# stated rather than cropped silently.
-DISPLAY_NAME_LIMIT = 24
-
-# The line in the crew's files usually runs on past the name
-# ("Ali — Sr System Admin; ..."), so each capture stops at the first
-# full stop.
-_NAME_PATTERNS = (
-    re.compile(r"\*\*Name:\*\*\s*(.+)"),
-    re.compile(r"User'?s name is\s+(.+)"),
-    re.compile(r"Owner:\s*(.+)"),
-)
-
-# zoneinfo has no zone database on this platform out of the box: Windows
-# wants the tzdata package, which the build rules forbid. Point zoneinfo —
-# through its documented PYTHONTZPATH hook, so the check still *is*
-# "a zone Python's zoneinfo knows" — at the IANA tree that ships on the
-# machine. On a normal host bare ZoneInfo already works and the search
-# below only ever confirms what the platform says. The probe file proves
-# a candidate directory is a real zone database, not merely present.
-_TZ_PROBE = "America/Toronto"
+# What the crew calls you lives in their files, not ours. USER.md lines usually
+# run on past the name, so each pattern stops at the first full stop or section
+# mark. "User name:" is what a Hermes USER.md actually says on a real install.
+_NAME_RES = [re.compile(p, re.I) for p in (
+    r"\*\*Name:\*\*\s*([^.\n§]+)",
+    r"User's name is\s+([^.\n§]+)",
+    r"User name:\s*([^.\n§]+)",
+    r"Owner:\s*([^.\n§]+)",
+)]
 
 
-def _tz_root_patterns():
-    # the IANA tree that ships with this machine lives under the host
-    # install ($HERMES_HOME); ~/.hermes is the portable spelling
-    bases = []
-    for base in (os.environ.get("HERMES_HOME"), str(Path.home() / ".hermes")):
-        if base and base not in bases:
-            bases.append(base)
-    patterns = [
-        str(Path(base) / "tools" / "git-*" / "ucrt64" / "share" / "zoneinfo")
-        for base in bases
-    ]
-    patterns += ["/usr/share/zoneinfo", "/usr/lib/zoneinfo"]
-    return patterns
-
-
-def _install_tz_root():
-    # zoneinfo's C implementation fixes its root directory at import time —
-    # the moment `from zoneinfo import ZoneInfo` runs — and ignores any env
-    # change made after that, so the tree must be on PYTHONTZPATH BEFORE the
-    # import below, in this order. setdefault leaves an operator-provided
-    # tree intact.
-    for pattern in _tz_root_patterns():
-        for hit in sorted(glob.glob(pattern), reverse=True):
-            if (Path(hit) / _TZ_PROBE).is_file():
-                os.environ.setdefault("PYTHONTZPATH", hit)
-                return
-
-
-_install_tz_root()
-
-# import position is deliberate and load-bearing: only after _install_tz_root
-from zoneinfo import ZoneInfo
-
-
-def _knows_zone(zone):
-    try:
-        ZoneInfo(zone)
-        return True
-    except Exception:
-        return False
-
-
-def _name_from_file(path):
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except OSError:
-        return None
-    for line in text.splitlines():
-        for pattern in _NAME_PATTERNS:
-            m = pattern.search(line)
-            if m:
-                name = m.group(1).split(".", 1)[0].strip()
-                if name:
-                    return name
+def _find_name(text):
+    for rx in _NAME_RES:
+        m = rx.search(text)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
     return None
 
 
 def operator_name():
-    # the crew's own files first, in the order the spec gives; the
-    # system user is the fallback store.py already seeded, so no other
-    # guess may exist
-    found = (
-        _name_from_file(HERMES / "memories" / "USER.md")
-        or _name_from_file(HERMES / "SOUL.md")
-    )
-    return found or store.settings()["operator_name"]
+    for path in (roster.HERMES / "memories" / "USER.md", roster.HERMES / "SOUL.md"):
+        n = _find_name(roster._read(path))
+        if n:
+            return n
+    return store.settings()["operator_name"]  # the system user store.py defaulted to
 
 
-def full_settings():
-    out = store.settings()
-    out["operator_name"] = operator_name()
-    return out
+def current():
+    s = store.settings()
+    s["operator_name"] = operator_name()
+    return s
 
 
 def register(route, ApiError):
-
-    def _validate(key, value):
-        # every key is validated before anything is written, so a 400 on
-        # the third key cannot leave the first two half-saved
-        if key == "display_name":
-            if not isinstance(value, str):
-                raise ApiError(400, "display_name must be a string")
-            name = value.strip()
-            if len(name) > DISPLAY_NAME_LIMIT:
-                raise ApiError(
-                    400,
-                    f"display_name is {len(name)} characters; the limit is {DISPLAY_NAME_LIMIT}",
-                )
-            return name
-        if key == "timezone":
-            if not isinstance(value, str) or not _knows_zone(value):
-                raise ApiError(
-                    400, f"timezone {value!r} is not a zone Python's zoneinfo knows"
-                )
-            return value
-        # voice_engine
-        if value not in VOICE_ENGINES:
-            raise ApiError(400, "voice_engine must be one of: local, studio, both")
-        return value
-
     @route("GET", "/api/settings")
     def get_settings(req, query, body):
-        return {"settings": full_settings()}
+        return {"settings": current()}
 
     @route("POST", "/api/settings")
     def post_settings(req, query, body):
-        payload = body if body is not None else {}
-        if not isinstance(payload, dict):
-            raise ApiError(400, "body must be a JSON object")
-        # the page wraps the partial as {settings: {...}}; a bare object
-        # is just as welcome
-        if isinstance(payload.get("settings"), dict):
-            payload = payload["settings"]
-        changes = {}
-        for key, value in payload.items():
-            if key in READ_ONLY:
-                raise ApiError(
-                    400,
-                    "operator_name is read-only here: it lives in the crew's files, not ours",
-                )
-            if key not in WRITABLE:
-                raise ApiError(400, f"unknown setting: {key}")
-            changes[key] = value
-        if not changes:
-            # nothing given: nothing saved, and no audit row for a no-op
-            return {"settings": full_settings()}
-        validated = {key: _validate(key, value) for key, value in changes.items()}
-        store.save_settings(validated)
-        store.audit("operator", "settings.update", {"keys": sorted(validated)})
-        return {"settings": full_settings()}
+        # The page sends {settings: {...}}; a bare object is accepted too.
+        changes = body.get("settings", body) if isinstance(body.get("settings", body), dict) else None
+        if changes is None:
+            raise ApiError(400, "settings must be an object")
+        if "operator_name" in changes:
+            raise ApiError(400, "operator_name is read only: it is what the crew calls you "
+                                "and it lives in their files")
+        unknown = [k for k in changes if k not in WRITABLE]
+        if unknown:
+            raise ApiError(400, "Unknown setting: " + ", ".join(sorted(unknown)))
+        clean = {}
+        if "display_name" in changes:
+            v = changes["display_name"]
+            v = v.strip() if isinstance(v, str) else None
+            if v is None:
+                raise ApiError(400, "display_name must be text")
+            if len(v) > 24:
+                # Rejected rather than truncated: the header is built for a first name.
+                raise ApiError(400, "display_name is limited to 24 characters (got %d)" % len(v))
+            clean["display_name"] = v
+        if "timezone" in changes:
+            v = changes["timezone"]
+            try:
+                ZoneInfo(v)
+            except (ZoneInfoNotFoundError, ValueError, TypeError, OSError):
+                raise ApiError(400, "Unknown timezone: %r" % (v,))
+            clean["timezone"] = v
+        if "voice_engine" in changes:
+            if changes["voice_engine"] not in ENGINES:
+                raise ApiError(400, "voice_engine must be one of: " + ", ".join(ENGINES))
+            clean["voice_engine"] = changes["voice_engine"]
+        if "auto_approve_missions" in changes:
+            if changes["auto_approve_missions"] not in ("0", "1", 0, 1, True, False):
+                raise ApiError(400, "auto_approve_missions must be on or off")
+            clean["auto_approve_missions"] = "1" if changes["auto_approve_missions"] in ("1", 1, True) else "0"
+        if clean:
+            store.save_settings(clean)
+            store.audit("operator", "settings.save", clean)
+            roster.invalidate()
+        return {"settings": current()}
