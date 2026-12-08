@@ -3,6 +3,7 @@ import base64
 import json
 import mimetypes
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -115,6 +116,146 @@ def run_turn(profile, conv, text, image=None):
     return reply, ms
 
 
+def _sse(event, payload):
+    return "event: %s\ndata: %s\n\n" % (event, json.dumps(payload, ensure_ascii=False))
+
+
+def _stream_chat_turn(profile, conv, prompt, image, turn_id, dropped):
+    """Stream Hermes JSONL text deltas to the browser and persist the final answer."""
+    lock = _lock(profile)
+    acquired = False
+    process = None
+    finished = False
+    reply_parts = []
+    stderr_tail = bytearray()
+    t0 = time.monotonic()
+    try:
+        yield _sse("status", {"message": "Starting the agent…"})
+        acquired = lock.acquire(timeout=TIMEOUT_S)
+        if not acquired:
+            raise RuntimeError("This agent is still answering another request. Try again shortly.")
+        command = _cmd(profile, conv, image) + ["--format", "stream-json"]
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       text=True, encoding="utf-8", errors="replace", bufsize=1,
+                                       cwd=str(Path.home()), env=company.env())
+        except OSError as exc:
+            raise RuntimeError("Could not start the Hermes agent: " + str(exc)) from exc
+
+        lines = queue.Queue()
+
+        def read_stdout():
+            try:
+                for line in process.stdout:
+                    lines.put(line)
+            finally:
+                lines.put(None)
+
+        def read_stderr():
+            while True:
+                block = process.stderr.read(2048)
+                if not block:
+                    return
+                stderr_tail.extend(block.encode("utf-8", "replace"))
+                if len(stderr_tail) > 8192:
+                    del stderr_tail[:-8192]
+
+        stdout_thread = threading.Thread(target=read_stdout, name="chat-stream-stdout", daemon=True)
+        stderr_thread = threading.Thread(target=read_stderr, name="chat-stream-stderr", daemon=True)
+        stdout_thread.start()
+        stderr_thread.start()
+        try:
+            process.stdin.write(prompt)
+            process.stdin.close()
+        except (BrokenPipeError, OSError) as exc:
+            raise RuntimeError("Hermes stopped before accepting the question.") from exc
+
+        result = None
+        stdout_done = False
+        while not stdout_done:
+            if time.monotonic() - t0 > TIMEOUT_S:
+                process.kill()
+                process.wait()
+                raise RuntimeError("The agent did not answer within %d seconds." % TIMEOUT_S)
+            try:
+                line = lines.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if line is None:
+                stdout_done = True
+                continue
+            try:
+                item = json.loads(line)
+            except (TypeError, ValueError):
+                continue
+            kind = item.get("type") if isinstance(item, dict) else None
+            if kind == "text" and isinstance(item.get("text"), str):
+                delta = item["text"]
+                if delta:
+                    reply_parts.append(delta)
+                    yield _sse("text", {"delta": delta})
+            elif kind == "result":
+                result = item
+            elif kind == "tool_use":
+                name = str(item.get("name") or "tool")[:64]
+                yield _sse("status", {"message": "Using " + name + "…"})
+            elif kind == "tool_result":
+                yield _sse("status", {"message": "Continuing the answer…"})
+
+        return_code = process.wait(timeout=5)
+        stdout_thread.join(timeout=1)
+        stderr_thread.join(timeout=1)
+        if return_code != 0 or (result and result.get("exit_code", 0) != 0):
+            error = clean(stderr_tail.decode("utf-8", "replace"))[-300:]
+            raise RuntimeError(error or "The agent could not finish this answer.")
+        final_reply = clean(str((result or {}).get("text") or "")) or clean("".join(reply_parts))
+        if not final_reply:
+            error = clean(stderr_tail.decode("utf-8", "replace"))[-300:]
+            raise RuntimeError(error or "The agent returned no reply.")
+        streamed = "".join(reply_parts)
+        if final_reply != streamed:
+            yield _sse("replace", {"text": final_reply})
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        store.execute("UPDATE chat_turns SET text=?, ms=?, thinking=0, at=? WHERE id=?",
+                      (final_reply, elapsed_ms, time.time(), turn_id))
+        finished = True
+        payload = {"ms": elapsed_ms}
+        if dropped:
+            payload["left_behind"] = dropped
+        yield _sse("done", payload)
+    except GeneratorExit:
+        if process and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        partial = "".join(reply_parts).strip()
+        if partial:
+            store.execute("UPDATE chat_turns SET text=?, thinking=0, at=? WHERE id=?",
+                          (partial + "\n\n[Response interrupted]", time.time(), turn_id))
+        else:
+            store.execute("DELETE FROM chat_turns WHERE id=?", (turn_id,))
+        finished = True
+        raise
+    except Exception as exc:
+        if process and process.poll() is None:
+            process.kill()
+            process.wait()
+        store.execute("DELETE FROM chat_turns WHERE id=?", (turn_id,))
+        finished = True
+        yield _sse("error", {"message": str(exc) or "The agent could not finish this answer."})
+    finally:
+        if process and process.poll() is None:
+            process.kill()
+            process.wait()
+        if not finished:
+            store.execute("DELETE FROM chat_turns WHERE id=?", (turn_id,))
+        if acquired:
+            lock.release()
+
+
 def ask(code, text, suffix="-mission"):
     """Used by the planner and by hire probes: a conversation of their own, so
     they never appear in the owner's chat history."""
@@ -163,7 +304,7 @@ def _save_files(files, ApiError):
 
 
 def register(route, ApiError):
-    from server import Raw
+    from server import Raw, Stream
     store.ensure(_SCHEMA, "chat")
 
     def agent_of(code):
@@ -204,6 +345,27 @@ def register(route, ApiError):
         if dropped:
             out["left_behind"] = dropped
         return out
+
+    @route("POST", "/api/chat/stream")
+    def chat_stream(req, query, body):
+        ag = agent_of(body.get("agent"))
+        text = body.get("text")
+        if not isinstance(text, str) or (not text.strip() and not body.get("files")):
+            raise ApiError(400, "text is required")
+        kept, dropped, image = _save_files(body.get("files"), ApiError)
+        prompt = vault.customer_context(text, ag["code"]) + knowledge.context(text) + text[:MAX_TEXT]
+        extra = [item for item in kept if item["_path"] != image]
+        if extra:
+            prompt += "\n\nAttached files (open them with your file tools):\n" + "\n".join(
+                "- %s (%s) at %s" % (item["name"], item["type"], item["_path"]) for item in extra)
+        public = [{key: value for key, value in item.items() if not key.startswith("_")} for item in kept]
+        conv = conv_name(ag["code"])
+        now = time.time()
+        store.execute("INSERT INTO chat_turns(agent,conv,source,role,text,at,files,channel) VALUES(?,?,?,?,?,?,?,?)",
+                      (ag["code"], conv, SOURCE, "you", text, now, json.dumps(public), body.get("channel")))
+        turn_id, _ = store.execute("INSERT INTO chat_turns(agent,conv,source,role,text,at,thinking) VALUES(?,?,?,?,?,?,1)",
+                                   (ag["code"], conv, SOURCE, "agent", "", now))
+        return Stream(_stream_chat_turn(ag["profile"], conv, prompt, image, turn_id, dropped))
 
     @route("GET", "/api/chat/history")
     def history(req, query, body):
