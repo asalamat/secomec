@@ -223,6 +223,26 @@ def register(route, ApiError):
                               "files": json.loads(r["files"] or "[]"), "thinking": bool(r["thinking"])}
                              for r in rows]}
 
+    @route("GET", "/api/chat/activity")
+    def activity(req, query, body):
+        profile = query.get("profile", "itsm-reporting")
+        if profile != "itsm-reporting":
+            raise ApiError(400, "Flow activity is available for the ITSM Reporting Agent only.")
+        ag = next((item for item in roster.roster()["agents"] if item["profile"] == profile), None)
+        if not ag:
+            return {"agent": None, "messages": []}
+        try:
+            limit = max(1, min(60, int(query.get("limit", 30))))
+        except ValueError:
+            raise ApiError(400, "limit must be a number")
+        rows = store.query("SELECT id,role,text,at,ms,thinking FROM chat_turns "
+                           "WHERE agent=? AND source=? AND role IN ('you','agent') "
+                           "ORDER BY id DESC LIMIT ?", (ag["code"], SOURCE, limit))
+        rows.reverse()
+        return {"agent": ag["code"], "messages": [
+            {"id": row["id"], "role": row["role"], "text": row["text"][:500], "at": row["at"],
+             "ms": row["ms"], "thinking": bool(row["thinking"])} for row in rows]}
+
     @route("POST", "/api/chat/forget")
     def forget(req, query, body):
         ag = agent_of(body.get("agent"))

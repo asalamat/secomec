@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import quote
 from xml.etree import ElementTree
@@ -173,7 +174,8 @@ def _text(name, data):
     return text
 
 
-def import_document(name, data, *, source="", source_key=None):
+def import_document(name, data, *, source="", source_key=None, db=None):
+    """Import a file, optionally inside the caller's initialized Knowledge transaction."""
     name = str(name).replace("\\", "/").rsplit("/", 1)[-1].strip()
     if not name or len(name) > 240 or re.search(r"[\x00-\x1f]", name):
         raise DocumentError("Give the document a valid file name")
@@ -182,9 +184,11 @@ def import_document(name, data, *, source="", source_key=None):
     external = source_key is not None
     if source_key is None:
         source_key = "upload:" + digest
-    store.ensure(SCHEMA, "knowledge")
-    db = store.con()
-    with db:
+    own_transaction = db is None
+    if own_transaction:
+        store.ensure(SCHEMA, "knowledge")
+        db = store.con()
+    with (db if own_transaction else nullcontext()):
         row = db.execute(
             "INSERT INTO knowledge_documents(source_key,name,source,digest,imported_at,original) "
             "VALUES(?,?,?,?,?,?) ON CONFLICT(source_key) DO UPDATE SET "

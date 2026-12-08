@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from ctypes import wintypes as w
 
 
@@ -75,6 +76,35 @@ def seal_credentials(username, password):
         return encrypt(payload)
     finally:
         c.memset(payload, 0, c.sizeof(payload))
+
+
+@contextmanager
+def open_credentials(encrypted):
+    """Unseal the fixed-size Vault buffers for an approved local operation."""
+    crypt = c.WinDLL("crypt32", use_last_error=True).CryptUnprotectData
+    crypt.argtypes = (c.POINTER(Blob), c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p,
+                      w.DWORD, c.POINTER(Blob))
+    crypt.restype = w.BOOL
+    free = c.WinDLL("kernel32").LocalFree
+    free.argtypes = (c.c_void_p,)
+    free.restype = c.c_void_p
+    buffer = (c.c_char * len(encrypted)).from_buffer(encrypted)
+    source = Blob(len(encrypted), c.addressof(buffer))
+    output = Blob()
+    if not crypt(c.byref(source), None, None, None, None, 1, c.byref(output)):
+        raise c.WinError(c.get_last_error())
+    try:
+        user_type, password_type = c.c_wchar * 514, c.c_wchar * 257
+        if output.size != c.sizeof(user_type) + c.sizeof(password_type):
+            raise OSError("Invalid credential buffer size")
+        username = user_type.from_address(output.data).value
+        password = password_type.from_address(output.data + c.sizeof(user_type)).value
+        if not username or not password:
+            raise OSError("Incomplete credential")
+    finally:
+        c.memset(output.data, 0, output.size)
+        free(output.data)
+    yield username, password
 
 
 def prompt(request):

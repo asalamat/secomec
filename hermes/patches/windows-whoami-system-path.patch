@@ -1,0 +1,36 @@
+diff --git a/hermes_cli/gateway_runtime_service.py b/hermes_cli/gateway_runtime_service.py
+index 6d2e5c35f5..95e28aaeeb 100644
+--- a/hermes_cli/gateway_runtime_service.py
++++ b/hermes_cli/gateway_runtime_service.py
+@@ -80,0 +81,10 @@ def _run(argv: list[str] | tuple[str, ...], deadline: float, *, encoding: str |
++def _windows_whoami_executable() -> str:
++    """Use Windows' account-query tool, not a Unix ``whoami.exe`` earlier on PATH."""
++    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
++    executable = Path(root) / "System32" / "whoami.exe"
++    if not executable.is_file():
++        raise RuntimeStartError("service_identity_unverified",
++                                detail=f"Windows system identity tool was not found: {executable}")
++    return str(executable)
++
++
+@@ -278 +288,2 @@ def _windows(home: Path, deadline: float) -> ExistingService | None:
+-        accounts = list(csv.reader(io.StringIO(query(unverified, "whoami.exe", "/USER", "/FO", "CSV", "/NH"))))
++        whoami = _windows_whoami_executable()
++        accounts = list(csv.reader(io.StringIO(query(unverified, whoami, "/USER", "/FO", "CSV", "/NH"))))
+diff --git a/tests/hermes_cli/test_gateway_runtime_service_detail.py b/tests/hermes_cli/test_gateway_runtime_service_detail.py
+index 18a0e85be8..9402eea46d 100644
+--- a/tests/hermes_cli/test_gateway_runtime_service_detail.py
++++ b/tests/hermes_cli/test_gateway_runtime_service_detail.py
+@@ -80,0 +81,12 @@ def test_an_unexpected_whoami_answer_is_named(tmp_path, monkeypatch):
++def test_windows_identity_uses_system_whoami_not_path(tmp_path, monkeypatch):
++    from hermes_cli import gateway_runtime_service as service
++
++    system32 = tmp_path / "System32"
++    system32.mkdir()
++    executable = system32 / "whoami.exe"
++    executable.touch()
++    monkeypatch.setenv("SystemRoot", str(tmp_path))
++
++    assert service._windows_whoami_executable() == str(executable)
++
++

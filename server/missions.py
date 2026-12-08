@@ -14,6 +14,7 @@ import credential_vault
 import docs
 import hermesctl
 import knowledge
+import ops
 import roster
 import store
 import vault
@@ -30,6 +31,7 @@ OPEN_CARD = ("triage", "todo", "ready", "running", "scheduled", "review")
 RETRY_CAP = 3
 POLL_S = 20
 TERMINAL = ("delivered", "stopped", "cancelled")
+WAITING_FOR_VAULT = "awaiting_credentials"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS missions(
@@ -52,6 +54,8 @@ CREATE TABLE IF NOT EXISTS mission_controls(
   mission_id TEXT PRIMARY KEY REFERENCES missions(id), max_attempts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS mission_vault_references(
   mission_id TEXT PRIMARY KEY REFERENCES missions(id), entry_id TEXT NOT NULL, target TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mission_vault_controls(
+  mission_id TEXT PRIMARY KEY REFERENCES missions(id), approval_required INTEGER NOT NULL DEFAULT 0);
 """
 
 # Mutations by the watcher and by the verbs must not interleave: a tick that
@@ -105,6 +109,55 @@ def _saved_vault_reference(mid):
     )
 
 
+_LIVE_SSH = re.compile(
+    r"^Known approved access method: SSH\s*$|"
+    r"\b(?:using|via|over|with|through)\s+(?:the\s+)?(?:nexora_ssh|ssh)\b|"
+    r"\b(?:run|use|invoke)\s+(?:the\s+)?nexora_ssh\b|"
+    r"\bssh\s+(?:(?:into|to)\b|[\w.-]+@)|"
+    r"\b(?:log|sign)\s*in(?:to)?\s+(?:to\s+)?(?:[^.\n]{0,65}\b(?:switch(?:es)?|router(?:s)?|server(?:s)?|device(?:s)?)\b|(?:\d{1,3}\.){3}\d{1,3}\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _ssh_preflight(texts, vault_available):
+    if not any(_LIVE_SSH.search(text) for text in texts):
+        return None
+    access = ("A Vault credential is linked for operator sign-in." if vault_available else
+              "There is no current Vault credential linked for operator sign-in.")
+    return ("This plan requires live SSH. " + access +
+            " Standard missions require a redacted export for this work. Use an approved SSH connector for live collection.")
+
+
+def _vault_available(mid):
+    reference = _saved_vault_reference(mid)
+    return bool(reference and credential_vault.reference(reference["entry_id"]) == reference["target"])
+
+
+def _vault_requirement(mid):
+    control = store.one("SELECT approval_required FROM mission_vault_controls WHERE mission_id=?", (mid,))
+    return bool(control and control["approval_required"]), ops.mission_vault_approval(mid)
+
+
+def _vault_block(ssh_needed, available, approval_required, approval):
+    if (ssh_needed or approval_required or approval) and not available:
+        return "Link an available Vault credential before this mission can start."
+    return ops.vault_approval_block(approval, required=approval_required)
+
+
+def _planning_vault_block(m, steps=None):
+    mid = m["id"]
+    approval_required, approval = _vault_requirement(mid)
+    steps = _steps(mid) if steps is None else steps
+    ssh_needed = bool(_LIVE_SSH.search(m["objective"])) or any(_LIVE_SSH.search(step["title"]) for step in steps)
+    return _vault_block(ssh_needed, _vault_available(mid), approval_required, approval)
+
+
+def _run_preflight(m, steps):
+    return _planning_vault_block(m, steps) or _ssh_preflight(
+        [m["objective"], *(step["title"] for step in steps)], _vault_available(m["id"])
+    )
+
+
 def _public(m, with_children=True):
     now = time.time()
     steps = _steps(m["id"])
@@ -118,7 +171,7 @@ def _public(m, with_children=True):
                              "time_limit_min", "priority", "deadline", "length")}
     if m["status"] == "change_control":
         out["change"] = store.one(
-            "SELECT c.id,c.status FROM change_requests c JOIN mission_changes mc ON mc.change_id=c.id WHERE mc.mission_id=?",
+            "SELECT c.id,c.status,c.target FROM change_requests c JOIN mission_changes mc ON mc.change_id=c.id WHERE mc.mission_id=?",
             (m["id"],),
         )
         if out["change"] and out["change"]["status"] == "scheduled":
@@ -127,6 +180,7 @@ def _public(m, with_children=True):
                 out["change"]["scheduled_for"] = schedule["starts_at"]
                 out["change"]["schedule_due"] = schedule["starts_at"] <= now
     out["max_attempts"] = m["max_attempts"] or RETRY_CAP
+    out["vault_approval_required"], out["vault_approval"] = _vault_requirement(m["id"])
     saved_reference = _saved_vault_reference(m["id"])
     if saved_reference:
         expected = saved_reference["change_target"]
@@ -135,7 +189,13 @@ def _public(m, with_children=True):
             "available": (expected is None or expected.casefold() == saved_reference["target"].casefold())
                          and credential_vault.reference(saved_reference["entry_id"]) == saved_reference["target"],
         }
-    out.update({"review": bool(m["review"]), "time_left_s": left, "team": codes,
+    if m["status"] == WAITING_FOR_VAULT:
+        out["planning_preflight"] = _planning_vault_block(m, steps) or "Vault access is ready. Planning will start shortly."
+    if m["status"] == "awaiting_approval" and steps:
+        blocked = _run_preflight(m, steps)
+        if blocked:
+            out["run_preflight"] = blocked
+    out.update({"review": bool(m["review"]), "auto_team": bool(m["auto_team"]), "time_left_s": left, "team": codes,
                 "agents": [{"code": c, "name": by_code[c]["name"], "short": by_code[c]["short"]}
                            for c in codes if c in by_code],
                 "steps": [{"idx": s["idx"], "title": s["title"], "agent": s["agent"], "type": s["type"],
@@ -190,7 +250,15 @@ def _parse_plan(reply, allowed, max_steps, stay_in_team=False):
 
 def _plan(mid):
     try:
-        m = _mission(mid)
+        with _mlock:
+            m = _mission(mid)
+            if not m or m["status"] != "planning":
+                return
+            blocked = _planning_vault_block(m)
+            if blocked:
+                _set(mid, status=WAITING_FOR_VAULT)
+                _ev(mid, "warning", blocked)
+                return
         agents = _agents()
         team = json.loads(m["team"] or "[]")
         pool = [a for a in agents if a["present"] and can_answer(a["profile"])]
@@ -241,15 +309,21 @@ def _plan(mid):
                 # The seat the operator picked, if they picked one: falling back to the Executor ignored their choice.
                 pick = next((a for a in allowed if not m["auto_team"] and a["code"] in team), orch)
                 steps = [{"agent": pick["code"], "title": m["objective"][:200], "needs": []}]
-            for i, s in enumerate(steps):
-                store.execute("INSERT INTO mission_steps(mission_id,idx,agent,title,needs) VALUES(?,?,?,?,?)",
-                              (mid, i, s["agent"], s["title"], json.dumps(s["needs"])))
+            db = store.con()
+            with db:
+                db.execute("DELETE FROM mission_steps WHERE mission_id=?", (mid,))
+                db.executemany("INSERT INTO mission_steps(mission_id,idx,agent,title,needs) VALUES(?,?,?,?,?)",
+                               ((mid, i, s["agent"], s["title"], json.dumps(s["needs"])) for i, s in enumerate(steps)))
             # An operator-picked team stays as picked, so a replan starts from their choice and not from
             # whatever a fallback plan happened to use.
             _set(mid, status="awaiting_approval", planned_at=time.time(),
                  **({"team": json.dumps(sorted({s["agent"] for s in steps}))} if m["auto_team"] else {}))
             _ev(mid, "planned", "Planned %d step%s. Waiting for your approval; nothing has started."
                 % (len(steps), "" if len(steps) == 1 else "s"))
+            blocked = _run_preflight(cur, steps)
+            if blocked:
+                _ev(mid, "warning", blocked)
+                return
             if store.settings().get("auto_approve_missions") == "1":
                 # The operator switched this company to start planned missions on its own. Only the start is
                 # automatic: the review at the end, and a lawyer's sign-off on anything outbound, are not.
@@ -405,7 +479,7 @@ def _correct_linked_vault_claims(text):
     return re.sub(
         r"(?m)^- If operator credentials for [^\n]+ are provisioned into the vault/secret store, "
         r"re-running this step returns[^\n]+",
-        "- Provide an approved, redacted switch export for agent review. Confirm port state before applying a change.",
+        "- Confirm the actual device configuration before applying the change.",
         text, flags=re.IGNORECASE,
     )
 
@@ -475,6 +549,12 @@ def _finish(m, steps):
 
 def _tick():
     with _mlock:
+        for m in store.query("SELECT id,objective FROM missions WHERE status=?", (WAITING_FOR_VAULT,)):
+            mid = m["id"]
+            if not _planning_vault_block(m):
+                _set(mid, status="planning", planned_at=None, completed_at=None, error=None)
+                _ev(mid, "plan", "Vault access is ready. Planning started.")
+                _start_plan(mid)
         for m in store.query("SELECT m.*,c.max_attempts FROM missions m LEFT JOIN mission_controls c ON c.mission_id=m.id "
                              "WHERE m.status='running'"):
             try:
@@ -608,6 +688,9 @@ def _approve(m, ApiError):
     steps = _steps(m["id"])
     if not steps:
         raise ApiError(400, "This mission has no steps to run")
+    blocked = _run_preflight(m, steps)
+    if blocked:
+        raise ApiError(409, blocked)
     _set(m["id"], status="running", started_at=time.time(), error=None)
     cards, placed, failed = {}, 0, set()
     for s in steps:
@@ -635,6 +718,11 @@ def _approve(m, ApiError):
 
 
 def _send_back(m, note, ApiError):
+    required, approval = _vault_requirement(m["id"])
+    available = _vault_available(m["id"])
+    blocked = _vault_block(bool(_LIVE_SSH.search(note)), available, required, approval) or _ssh_preflight([note], available)
+    if blocked:
+        raise ApiError(409, blocked)
     steps = _steps(m["id"])
     last = steps[-1] if steps else None
     agent = last["agent"] if last else next(a["code"] for a in _agents() if a["profile"] == "default")
@@ -659,8 +747,7 @@ def register(route, ApiError):
     # A plan interrupted by a restart has no thread any more.
     def _resume():
         for m in store.query("SELECT id FROM missions WHERE status='planning'"):
-            if not _steps(m["id"]):
-                _start_plan(m["id"])
+            _start_plan(m["id"])
     company.each(_resume)
     threading.Thread(target=_loop, daemon=True, name="mission-watch").start()
 
@@ -724,8 +811,9 @@ def register(route, ApiError):
             raise ApiError(400, "objective is limited to 4000 characters")
         name = (body.get("name") or "").strip()[:120] or obj.strip()[:60]
         change_control = body.get("change_control", False)
+        vault_approval_required = body.get("vault_approval_required", False)
         target = body.get("change_target", "")
-        if not isinstance(change_control, bool) or not isinstance(target, str) or len(target.strip()) > changes.FIELDS["target"]:
+        if not isinstance(change_control, bool) or not isinstance(vault_approval_required, bool) or not isinstance(target, str) or len(target.strip()) > changes.FIELDS["target"]:
             raise ApiError(400, "Use a valid mission type and a change target of up to 300 characters.")
         status = "change_control" if change_control else "planning"
         evidence_id = body.get("evidence_id")
@@ -745,6 +833,8 @@ def register(route, ApiError):
                 raise ApiError(400, "Select an available credential from this company's Vault.")
             if change_control and vault_target.casefold() != target.strip().casefold():
                 raise ApiError(400, "The change target must match the selected Vault service label.")
+        if not change_control and (vault_approval_required or (_LIVE_SSH.search(obj) and vault_target is None)):
+            status = WAITING_FOR_VAULT
         length = body.get("length") or "medium"
         if length not in LENGTHS:
             raise ApiError(400, "length must be short, medium or long")
@@ -778,12 +868,19 @@ def register(route, ApiError):
                 if vault_target is not None:
                     db.execute("INSERT INTO mission_vault_references(mission_id,entry_id,target) VALUES(?,?,?)",
                                (mid, entry_id, vault_target))
+                if vault_approval_required:
+                    db.execute("INSERT INTO mission_vault_controls(mission_id,approval_required) VALUES(?,1)", (mid,))
                 event = "ITSM proposal #%d queued for drafting." % change_id if change_control else "Mission created. Planning has started."
+                if status == WAITING_FOR_VAULT:
+                    event = "Mission saved. Waiting for Vault access before planning."
                 db.execute("INSERT INTO mission_events(mission_id,ts,kind,text) VALUES(?,?,?,?)", (mid, at, "created", event))
             store.audit("operator", "mission.launch", {"id": mid})
+            if vault_approval_required:
+                ops.request_mission_vault_approval(mid)
         if change_control:
             return {"id": mid, "status": status, "change_id": change_id}
-        _start_plan(mid)
+        if status == "planning":
+            _start_plan(mid)
         return {"id": mid, "status": status}
 
     @route("POST", "/api/missions/action")
@@ -824,13 +921,17 @@ def register(route, ApiError):
                 store.audit("operator", "mission.send_back", {"id": mid})
             elif act == "replan":
                 need("awaiting_approval", "review", "stopped")
-                store.execute("DELETE FROM mission_steps WHERE mission_id=?", (mid,))
-                _set(mid, status="planning", planned_at=None, completed_at=None, error=None)
-                _ev(mid, "replan", "Replanning: the old steps were discarded.")
+                blocked = _planning_vault_block(m)
+                if blocked:
+                    _set(mid, status=WAITING_FOR_VAULT)
+                    _ev(mid, "replan", "Replan requested. " + blocked)
+                else:
+                    _set(mid, status="planning", planned_at=None, completed_at=None, error=None)
+                    _ev(mid, "replan", "Replanning started.")
+                    _start_plan(mid)
                 store.audit("operator", "mission.replan", {"id": mid})
-                _start_plan(mid)
             elif act in ("stop", "cancel"):
-                need("planning", "awaiting_approval", "running", "review")
+                need(WAITING_FOR_VAULT, "planning", "awaiting_approval", "running", "review")
                 if not _stop(m, "stopped" if act == "stop" else "cancelled",
                              "Stopped by the operator." if act == "stop" else "Cancelled by the operator."):
                     raise ApiError(409, "The stop could not be confirmed on the Hermes board.")

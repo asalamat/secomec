@@ -1,4 +1,6 @@
-# NEXORA: start here
+# Archived KomputerMechanic build-pack notes
+
+> These instructions describe an older third-party prompt-pack workflow and are not the SOCOMEC installation guide. For the current application rebuild and startup steps, use [README.md](README.md).
 
 This package has the prompts and guides to build NEXORA, a mission control dashboard for a fleet of Hermes agents. Here is what each file is and which ones you need.
 

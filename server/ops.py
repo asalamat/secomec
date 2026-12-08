@@ -9,6 +9,7 @@ NEXORA/Ops/REVIEW.md is rewritten from the open items, so the next review (or an
 import json
 import os
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -35,10 +36,43 @@ LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ (WARNING|ERROR|CRITICA
 TOOL_ERR = re.compile(r"^Tool (\S+) returned error \(([\d.]+)s\): (.*)$")
 TOOL_DONE = re.compile(r"^tool (\S+) completed \(([\d.]+)s")
 _lock = threading.Lock()
+VAULT_APPROVAL_SUMMARY = re.compile(r"Vault approval [g-z]{12}")
 
 
 def _ensure():
     store.ensure(_SCHEMA, "ops")
+
+
+def mission_vault_approval(mid):
+    _ensure()
+    references = re.compile(r"(?<![\w-])" + re.escape(mid) + r"(?![\w-])", re.I)
+    for row in store.query("SELECT id,status,summary,detail FROM ops_issues "
+                           "WHERE kind='suggestion' AND summary LIKE 'Vault approval %' AND detail LIKE ? ORDER BY id DESC",
+                           ("%" + mid + "%",)):
+        if not VAULT_APPROVAL_SUMMARY.fullmatch(row["summary"]):
+            continue
+        try:
+            detail = json.loads(row["detail"])
+        except ValueError:
+            continue
+        if isinstance(detail, dict) and (detail.get("mission") == mid or
+                (not detail.get("mission") and references.search(str(detail.get("purpose", ""))))):
+            return {"id": row["id"], "status": row["status"]}
+    return None
+
+
+def request_mission_vault_approval(mid):
+    reference = "".join(secrets.choice("ghjklmnpqrstvwxyz") for _ in range(12))
+    detail = {"mission": mid, "service": f"Mission {mid}", "purpose": "Approve the access scope recorded on this mission before work starts."}
+    return record("operator", "suggestion", "Vault approval " + reference, json.dumps(detail), source="system")
+
+
+def vault_approval_block(approval, *, required=False):
+    if approval and approval["status"] == "ignored":
+        return "Vault access approval was declined. Review the decision in Vault."
+    if (approval and approval["status"] != "fixed") or (required and not approval):
+        return "Approve the mission’s access request in Vault before work can start."
+    return None
 
 
 def _norm(s):
@@ -202,6 +236,7 @@ def _loop():
 
 
 def register(route, ApiError):
+    _ensure()
     threading.Thread(target=_loop, daemon=True, name="ops-harvest").start()
 
     @route("GET", "/api/ops")
@@ -218,7 +253,19 @@ def register(route, ApiError):
         _ensure()
         if body.get("status") not in ("open", "fixed", "ignored"):
             raise ApiError(400, "status must be open, fixed or ignored")
-        _, n = store.execute("UPDATE ops_issues SET status=?, note=? WHERE id=?", (body["status"], str(body.get("note") or "")[:500], int(body.get("id") or 0)))
+        try:
+            issue_id = int(body.get("id") or 0)
+        except (TypeError, ValueError):
+            issue_id = 0
+        if not 0 < issue_id < 2**63:
+            raise ApiError(400, "Select a valid review item.")
+        issue = store.one("SELECT summary FROM ops_issues WHERE id=?", (issue_id,))
+        if issue and VAULT_APPROVAL_SUMMARY.fullmatch(issue["summary"]):
+            host = req.headers.get("Host", "").lower()
+            port = req.server.server_port
+            if host not in (f"127.0.0.1:{port}", f"localhost:{port}") or req.headers.get("Origin", "").lower() != f"http://{host}":
+                raise ApiError(403, "Make the access decision in the local Vault dashboard.")
+        _, n = store.execute("UPDATE ops_issues SET status=?, note=? WHERE id=?", (body["status"], str(body.get("note") or "")[:500], issue_id))
         if not n:
             raise ApiError(404, "No such item")
         export()

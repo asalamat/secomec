@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 # Order is irrelevant, but the whole list is written now so that every module
 # added later is picked up with no further wiring.
 MODULES = ("settings", "avatars", "chat", "voice", "missions", "workforce",
-           "cron", "docs", "health", "traffic", "files", "terminal", "models", "cloud", "customers", "company", "evidence", "vault", "live", "cases", "mailbrowse", "ops", "providers", "usage", "leads", "knowledge", "knowledge_sharepoint", "board", "credential_vault", "changes", "switch_inventory")
+           "cron", "docs", "health", "traffic", "files", "terminal", "models", "cloud", "customers", "company", "evidence", "vault", "live", "cases", "mailbrowse", "ops", "providers", "usage", "leads", "knowledge", "knowledge_sharepoint", "board", "credential_vault", "changes", "switch_inventory", "device_reports")
 
 ROUTES = {}          # (METHOD, path) -> handler(req, query, body)
 RAW_BODY_PATHS = set()  # paths whose POST body is handed over as raw bytes
