@@ -41,6 +41,28 @@ def _legacy_upgrade(c, name):
     def columns(table):
         return {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}
 
+    if name == "device_reports":
+        batch_schema = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='device_report_batches'").fetchone()
+        if batch_schema and "AUTOINCREMENT" not in batch_schema["sql"].upper():
+            return (
+                """
+                CREATE TABLE new_device_report_batches(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, report_type TEXT NOT NULL, created_at REAL NOT NULL);
+                INSERT INTO new_device_report_batches(id,report_type,created_at)
+                    SELECT id,report_type,created_at FROM device_report_batches;
+                DROP TABLE device_report_batches;
+                ALTER TABLE new_device_report_batches RENAME TO device_report_batches;
+                """,
+                """
+                INSERT INTO sqlite_sequence(name,seq)
+                    SELECT 'device_report_batches',0
+                    WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='device_report_batches');
+                UPDATE sqlite_sequence
+                    SET seq=MAX(seq,COALESCE((SELECT MAX(batch_id) FROM device_report_batch_items),0))
+                    WHERE name='device_report_batches';
+                """,
+            )
+
     if name == "missions" and "num" not in columns("missions") and columns("missions"):
         return (
             """

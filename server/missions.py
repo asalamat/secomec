@@ -16,6 +16,7 @@ import hermesctl
 import knowledge
 import ops
 import roster
+import soc_grp_directory
 import store
 import vault
 
@@ -25,13 +26,14 @@ LIMITS = {"time": [5, 10, 15, 30, 60, 120, 240, 480], "steps": [1, 2, 3, 4, 5, 6
 # number is a rough target and forbids counting.
 LENGTHS = {"short": "roughly 150 to 250 words", "medium": "roughly 400 to 600 words",
            "long": "roughly 900 to 1300 words"}
-ACTIONS = ("approve", "accept", "send_back", "replan", "stop", "cancel", "clear")
+ACTIONS = ("approve", "accept", "send_back", "replan", "stop", "cancel", "archive", "restore", "clear")
 ID_RE = re.compile(r"^NX-[0-9]{4,6}$")
 OPEN_CARD = ("triage", "todo", "ready", "running", "scheduled", "review")
 RETRY_CAP = 3
 POLL_S = 20
 TERMINAL = ("delivered", "stopped", "cancelled")
 WAITING_FOR_VAULT = "awaiting_credentials"
+ARCHIVABLE = TERMINAL + (WAITING_FOR_VAULT, "awaiting_approval", "review")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS missions(
@@ -61,6 +63,7 @@ CREATE TABLE IF NOT EXISTS mission_vault_controls(
 # Mutations by the watcher and by the verbs must not interleave: a tick that
 # reads a mission half way through approve would see cards that are not there yet.
 _mlock = threading.RLock()
+_directory_in_progress = set()
 
 
 def _ev(mid, kind, text):
@@ -81,6 +84,39 @@ def _mission(mid):
 
 def _steps(mid):
     return store.query("SELECT * FROM mission_steps WHERE mission_id=? ORDER BY idx", (mid,))
+
+
+def _change_for_mission(mid):
+    return store.one("SELECT c.id,c.status,c.target FROM change_requests c "
+                     "JOIN mission_changes mc ON mc.change_id=c.id WHERE mc.mission_id=?", (mid,))
+
+
+def _can_archive(status, change=None):
+    return status in ARCHIVABLE or (
+        status == "change_control" and change is not None and change["status"] in changes.CLOSED + ("archived",)
+    )
+
+
+def _set_archived(mission, archive, ApiError):
+    mid = mission["id"]
+    if (mission["cleared_at"] is not None) == archive:
+        return False
+    db = store.con()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if archive:
+            state = mission["status"]
+            linked = _change_for_mission(mid) if state == "change_control" else None
+            if not _can_archive(state, linked):
+                message = ("Close or archive the linked change before archiving this mission."
+                           if state == "change_control" else "Stop or finish the mission before archiving it.")
+                raise ApiError(409, message)
+        at = time.time()
+        db.execute("UPDATE missions SET cleared_at=? WHERE id=?", (at if archive else None, mid))
+        db.execute("INSERT INTO mission_events(mission_id,ts,kind,text) VALUES(?,?,?,?)",
+                   (mid, at, "archive" if archive else "restore",
+                    "Mission moved to Archive." if archive else "Mission restored from Archive."))
+    return True
 
 
 def can_answer(profile):
@@ -138,6 +174,13 @@ def _vault_requirement(mid):
     return bool(control and control["approval_required"]), ops.mission_vault_approval(mid)
 
 
+def _directory_request(m):
+    if company.current_slug() != company.MAIN or m["status"] == "change_control":
+        return None
+    request = soc_grp_directory.directory_request(m["objective"])
+    return request if request and request[0] in ("email", "lookup") and request[1] else None
+
+
 def _vault_block(ssh_needed, available, approval_required, approval):
     if (ssh_needed or approval_required or approval) and not available:
         return "Link an available Vault credential before this mission can start."
@@ -147,6 +190,8 @@ def _vault_block(ssh_needed, available, approval_required, approval):
 def _planning_vault_block(m, steps=None):
     mid = m["id"]
     approval_required, approval = _vault_requirement(mid)
+    if _directory_request(m):
+        return ops.vault_approval_block(approval, required=True)
     steps = _steps(mid) if steps is None else steps
     ssh_needed = bool(_LIVE_SSH.search(m["objective"])) or any(_LIVE_SSH.search(step["title"]) for step in steps)
     return _vault_block(ssh_needed, _vault_available(mid), approval_required, approval)
@@ -170,17 +215,17 @@ def _public(m, with_children=True):
                              "completed_at", "delivered_at", "result", "error", "max_steps", "max_turns",
                              "time_limit_min", "priority", "deadline", "length")}
     if m["status"] == "change_control":
-        out["change"] = store.one(
-            "SELECT c.id,c.status,c.target FROM change_requests c JOIN mission_changes mc ON mc.change_id=c.id WHERE mc.mission_id=?",
-            (m["id"],),
-        )
+        out["change"] = _change_for_mission(m["id"])
         if out["change"] and out["change"]["status"] == "scheduled":
             schedule = store.one("SELECT starts_at FROM change_schedule WHERE change_id=?", (out["change"]["id"],))
             if schedule:
                 out["change"]["scheduled_for"] = schedule["starts_at"]
                 out["change"]["schedule_due"] = schedule["starts_at"] <= now
+    out["archived_at"] = m["cleared_at"]
+    out["can_archive"] = m["cleared_at"] is None and _can_archive(m["status"], out.get("change"))
     out["max_attempts"] = m["max_attempts"] or RETRY_CAP
     out["vault_approval_required"], out["vault_approval"] = _vault_requirement(m["id"])
+    out["directory_lookup"] = bool(_directory_request(m))
     saved_reference = _saved_vault_reference(m["id"])
     if saved_reference:
         expected = saved_reference["change_target"]
@@ -189,9 +234,11 @@ def _public(m, with_children=True):
             "available": (expected is None or expected.casefold() == saved_reference["target"].casefold())
                          and credential_vault.reference(saved_reference["entry_id"]) == saved_reference["target"],
         }
-    if m["status"] == WAITING_FOR_VAULT:
-        out["planning_preflight"] = _planning_vault_block(m, steps) or "Vault access is ready. Planning will start shortly."
-    if m["status"] == "awaiting_approval" and steps:
+    if m["status"] == WAITING_FOR_VAULT and m["cleared_at"] is None:
+        out["planning_preflight"] = _planning_vault_block(m, steps) or (
+            "Vault access is ready. Run the directory lookup from this mission." if out["directory_lookup"]
+            else "Vault access is ready. Planning will start shortly.")
+    if m["status"] == "awaiting_approval" and m["cleared_at"] is None and steps:
         blocked = _run_preflight(m, steps)
         if blocked:
             out["run_preflight"] = blocked
@@ -258,6 +305,10 @@ def _plan(mid):
             if blocked:
                 _set(mid, status=WAITING_FOR_VAULT)
                 _ev(mid, "warning", blocked)
+                return
+            if _directory_request(m):
+                _set(mid, status="awaiting_approval", planned_at=time.time())
+                _ev(mid, "planned", "Ready for an operator to run the read-only Active Directory lookup.")
                 return
         agents = _agents()
         team = json.loads(m["team"] or "[]")
@@ -366,6 +417,7 @@ def _brief(m, s, steps, agent):
     linked = _saved_vault_reference(m["id"])
     access = ("\n\nThe mission has a Vault reference for operator sign-in. Tell the operator that it is linked, "
               "and ask for a redacted export if you need evidence from the service.") if linked else ""
+    directory_policy = "\n\n" + soc_grp_directory.POLICY if company.current_slug() == company.MAIN else ""
     return (
         'You are working in the NEXORA mission "%s" (%s).\n\nMission objective: %s\n\nYour step (%d of %d): %s\n\n'
         "Write your work as deliverable.md in this card's workspace, %s long. That length is a rough target, not a limit: "
@@ -378,7 +430,7 @@ def _brief(m, s, steps, agent):
         "Do not search password stores, profile files, or browser data for credentials. "
         "Keep credentials out of card text and deliverables."
         % (m["name"] or m["objective"][:60], m["id"], m["objective"], s["idx"] + 1, len(steps), s["title"],
-           LENGTHS.get(m["length"], LENGTHS["medium"]), m["time_limit_min"], share)) + access
+           LENGTHS.get(m["length"], LENGTHS["medium"]), m["time_limit_min"], share)) + access + directory_policy
 
 
 def _card_id(out):
@@ -549,14 +601,14 @@ def _finish(m, steps):
 
 def _tick():
     with _mlock:
-        for m in store.query("SELECT id,objective FROM missions WHERE status=?", (WAITING_FOR_VAULT,)):
+        for m in store.query("SELECT id,objective,status FROM missions WHERE status=? AND cleared_at IS NULL", (WAITING_FOR_VAULT,)):
             mid = m["id"]
             if not _planning_vault_block(m):
                 _set(mid, status="planning", planned_at=None, completed_at=None, error=None)
                 _ev(mid, "plan", "Vault access is ready. Planning started.")
                 _start_plan(mid)
         for m in store.query("SELECT m.*,c.max_attempts FROM missions m LEFT JOIN mission_controls c ON c.mission_id=m.id "
-                             "WHERE m.status='running'"):
+                             "WHERE m.status='running' AND m.cleared_at IS NULL"):
             try:
                 _watch(m)
             except Exception:
@@ -685,6 +737,8 @@ def _loop():
 
 # -- verbs ---------------------------------------------------------------------
 def _approve(m, ApiError):
+    if _directory_request(m):
+        raise ApiError(409, "Use Run directory lookup for this mission.")
     steps = _steps(m["id"])
     if not steps:
         raise ApiError(400, "This mission has no steps to run")
@@ -746,7 +800,7 @@ def register(route, ApiError):
     store.ensure(changes.SCHEMA, "changes")
     # A plan interrupted by a restart has no thread any more.
     def _resume():
-        for m in store.query("SELECT id FROM missions WHERE status='planning'"):
+        for m in store.query("SELECT id FROM missions WHERE status='planning' AND cleared_at IS NULL"):
             _start_plan(m["id"])
     company.each(_resume)
     threading.Thread(target=_loop, daemon=True, name="mission-watch").start()
@@ -760,9 +814,14 @@ def register(route, ApiError):
 
     @route("GET", "/api/missions")
     def list_missions(req, query, body):
-        where = "" if query.get("all") == "1" else "WHERE m.cleared_at IS NULL"
+        if query.get("archived") == "1":
+            where = "WHERE m.cleared_at IS NOT NULL"
+            order = "m.cleared_at DESC, m.num DESC"
+        else:
+            where = "" if query.get("all") == "1" else "WHERE m.cleared_at IS NULL"
+            order = "m.num DESC"
         rows = store.query("SELECT m.*,c.max_attempts FROM missions m LEFT JOIN mission_controls c ON c.mission_id=m.id "
-                           + where + " ORDER BY m.num DESC")
+                           + where + " ORDER BY " + order)
         return {"missions": [_public(m) for m in rows], "limits": LIMITS,
                 "vault_references": True, "change_evidence": True}
 
@@ -816,6 +875,8 @@ def register(route, ApiError):
         if not isinstance(change_control, bool) or not isinstance(vault_approval_required, bool) or not isinstance(target, str) or len(target.strip()) > changes.FIELDS["target"]:
             raise ApiError(400, "Use a valid mission type and a change target of up to 300 characters.")
         status = "change_control" if change_control else "planning"
+        directory_lookup = bool(_directory_request({"objective": obj, "status": status}))
+        vault_approval_required = vault_approval_required or directory_lookup
         evidence_id = body.get("evidence_id")
         evidence = None
         if evidence_id is not None:
@@ -881,7 +942,51 @@ def register(route, ApiError):
             return {"id": mid, "status": status, "change_id": change_id}
         if status == "planning":
             _start_plan(mid)
-        return {"id": mid, "status": status}
+        return {"id": mid, "status": status, "directory_lookup": directory_lookup}
+
+    @route("POST", "/api/missions/directory-lookup")
+    def directory_lookup(req, query, body):
+        ops.require_operator(req, body, ApiError)
+        mid = body.get("id")
+        if not isinstance(mid, str) or not ID_RE.fullmatch(mid):
+            raise ApiError(400, "Invalid mission id")
+        with _mlock:
+            m = _mission(mid)
+            if not m:
+                raise ApiError(404, "No such mission")
+            request = _directory_request(m)
+            if (not request or m["cleared_at"] is not None
+                    or m["status"] not in (WAITING_FOR_VAULT, "awaiting_approval", "review", "stopped", "delivered")):
+                raise ApiError(409, "This mission is unavailable for a directory lookup.")
+            blocked = _planning_vault_block(m)
+            if blocked:
+                raise ApiError(409, blocked)
+            if mid in _directory_in_progress:
+                raise ApiError(409, "A directory lookup is already running for this mission.")
+            _directory_in_progress.add(mid)
+        try:
+            kind, identifier = request
+            result = soc_grp_directory.lookup(identifier, by_display_name=kind == "email")
+            reply = soc_grp_directory.answer(request, authorized=True, read_user=lambda *_a, **_kw: result)
+            succeeded = result["status"] == "found" and (
+                kind != "email" or bool((result.get("user") or {}).get("email")))
+            # Keep the live record in the operator's response only.
+            report = ("The directory lookup completed. Use Run directory lookup to view a fresh result."
+                      if succeeded else reply)
+            with _mlock:
+                current = _mission(mid)
+                if (not current or current["cleared_at"] is not None or current["status"] == "cancelled"
+                        or _planning_vault_block(current)):
+                    raise ApiError(409, "The mission or its Vault approval changed during the directory lookup.")
+                now = time.time()
+                _set(mid, status="delivered" if succeeded else "stopped", result=report,
+                     completed_at=now, delivered_at=now if succeeded else None, error=None)
+                _ev(mid, "directory", "The operator's read-only directory lookup completed."
+                    if succeeded else "The directory lookup did not verify the requested information.")
+            return {"reply": reply}
+        finally:
+            with _mlock:
+                _directory_in_progress.discard(mid)
 
     @route("POST", "/api/missions/action")
     def action(req, query, body):
@@ -889,7 +994,7 @@ def register(route, ApiError):
         # Validated before any subprocess can be started.
         if act not in ACTIONS:
             raise ApiError(400, "action must be one of: " + ", ".join(ACTIONS))
-        if not isinstance(mid, str) or not ID_RE.match(mid):
+        if not isinstance(mid, str) or not ID_RE.fullmatch(mid):
             raise ApiError(400, "Invalid mission id")
         note = body.get("note") if isinstance(body.get("note"), str) else ""
         with _mlock:
@@ -897,6 +1002,15 @@ def register(route, ApiError):
             if not m:
                 raise ApiError(404, "No such mission")
             st = m["status"]
+            if mid in _directory_in_progress:
+                raise ApiError(409, "Wait for the directory lookup to finish.")
+            if act in ("archive", "restore", "clear"):
+                if act == "clear" and st not in TERMINAL:
+                    raise ApiError(400, "Clear is only available for finished missions.")
+                _set_archived(m, act != "restore", ApiError)
+                return {"mission": _public(_mission(mid))}
+            if m["cleared_at"] is not None:
+                raise ApiError(409, "Restore the mission from Archive before changing it.")
             if st == "change_control":
                 raise ApiError(409, "Review and manage this mission in Changes.")
 
@@ -904,6 +1018,12 @@ def register(route, ApiError):
                 if st not in states:
                     raise ApiError(400, "Cannot %s a mission that is %s" % (act, st))
             if act == "approve":
+                if _directory_request(m):
+                    need(WAITING_FOR_VAULT, "awaiting_approval", "review", "stopped", "delivered")
+                    blocked = _planning_vault_block(m)
+                    if blocked:
+                        raise ApiError(409, blocked)
+                    return {"mission": _public(m), "next_action": "directory_lookup"}
                 need("awaiting_approval")
                 _approve(m, ApiError)
             elif act == "accept":
@@ -935,23 +1055,17 @@ def register(route, ApiError):
                 if not _stop(m, "stopped" if act == "stop" else "cancelled",
                              "Stopped by the operator." if act == "stop" else "Cancelled by the operator."):
                     raise ApiError(409, "The stop could not be confirmed on the Hermes board.")
-            elif act == "clear":
-                need("delivered", "cancelled", "stopped")
-                _set(mid, cleared_at=time.time())
-                _ev(mid, "clear", "Cleared from the board. The report in Docs is untouched.")
             return {"mission": _public(_mission(mid))}
 
     @route("POST", "/api/missions/clear")
     def clear_many(req, query, body):
         ids = body.get("ids")
-        if not isinstance(ids, list) or not all(isinstance(i, str) and ID_RE.match(i) for i in ids):
+        if not isinstance(ids, list) or not all(isinstance(i, str) and ID_RE.fullmatch(i) for i in ids):
             raise ApiError(400, "ids must be a list of mission ids")
         n = 0
         with _mlock:
             for i in ids:
                 m = _mission(i)
-                if m and m["status"] in TERMINAL and not m["cleared_at"]:
-                    _set(i, cleared_at=time.time())
-                    _ev(i, "clear", "Cleared from the board. The report in Docs is untouched.")
+                if m and m["status"] in TERMINAL and _set_archived(m, True, ApiError):
                     n += 1
         return {"cleared": n}

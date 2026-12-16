@@ -9,6 +9,7 @@ import logging
 import re
 import sqlite3
 import time
+from contextlib import ExitStack
 
 import company
 import credential_vault
@@ -32,14 +33,23 @@ CREATE TABLE IF NOT EXISTS device_ssh_host_keys (
     device_id INTEGER PRIMARY KEY REFERENCES network_switches(id), ip TEXT NOT NULL,
     key_type TEXT NOT NULL, key_bytes BLOB NOT NULL, fingerprint TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS device_ssh_compatibility (
+    device_id INTEGER PRIMARY KEY REFERENCES network_switches(id), ip TEXT NOT NULL,
+    legacy_enabled INTEGER NOT NULL DEFAULT 0 CHECK(legacy_enabled IN (0,1))
+);
 CREATE TABLE IF NOT EXISTS device_report_batches (
-    id INTEGER PRIMARY KEY, report_type TEXT NOT NULL, created_at REAL NOT NULL
+    id INTEGER PRIMARY KEY AUTOINCREMENT, report_type TEXT NOT NULL, created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS device_report_batch_items (
     batch_id INTEGER NOT NULL REFERENCES device_report_batches(id), device_id INTEGER NOT NULL,
     ip TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', mission_id TEXT REFERENCES missions(id),
     error TEXT, PRIMARY KEY(batch_id,device_id)
 );
+CREATE TRIGGER IF NOT EXISTS device_report_batches_delete_items
+AFTER DELETE ON device_report_batches
+BEGIN
+    DELETE FROM device_report_batch_items WHERE batch_id=OLD.id;
+END;
 CREATE TRIGGER IF NOT EXISTS device_vault_unlink_on_address_change
 AFTER UPDATE OF ip ON network_switches WHEN OLD.ip <> NEW.ip
 BEGIN
@@ -50,12 +60,40 @@ AFTER UPDATE OF ip ON network_switches WHEN OLD.ip <> NEW.ip
 BEGIN
     DELETE FROM device_ssh_host_keys WHERE device_id=OLD.id;
 END;
+CREATE TRIGGER IF NOT EXISTS device_ssh_compatibility_reset_on_address_change
+AFTER UPDATE OF ip ON network_switches WHEN OLD.ip <> NEW.ip
+BEGIN
+    DELETE FROM device_ssh_compatibility WHERE device_id=OLD.id;
+END;
 """
 PORT_ROW = re.compile(r"^\s*(\d+/\d+/\d+(?::\d+)?)\s+(\d+|--)\s+(\S+)\s+\S+\s+(yes|no)\s+(up|down)\b", re.I)
 VLAN_ROW = re.compile(r"^\s*(\d+)\s+(\S+)\s+(up|down)(?:\s+\S+\s+\S+(?:\s+(.*))?)?\s*$", re.I)
-REPORT_TYPES = {"aos-cx": "Aruba AOS-CX", "windows": "Windows", "linux": "Linux"}
+LEGACY_HP_PLATFORM = "Legacy HP switch"
+LEGACY_HP_PORT_NAME = r"(?:[A-Z]?\d+|\d+/[A-Z]?\d+(?:/\d+)?)"
+LEGACY_HP_PORT = re.compile(LEGACY_HP_PORT_NAME, re.I)
+LEGACY_HP_PORT_ROW = re.compile(
+    rf"^[ \t]*({LEGACY_HP_PORT_NAME})[ \t]+[^|\n]*?\|[ \t]*(?:Yes|No)[ \t]+"
+    r"(Yes|No)[ \t]+(Up|Down)[ \t]+([^\s|]+)", re.I | re.MULTILINE)
+LEGACY_HP_VLAN_ROW = re.compile(
+    r"^[ \t]*(\d{1,4})[ \t]+([^|\n]+?)[ \t]*\|[ \t]*(Port-based|Protocol|Dynamic)\b", re.I | re.MULTILINE)
+LEGACY_HP_FIRMWARE = r"[A-Z]{1,3}\.\d{1,2}(?:\.\d+){1,2}"
+LEGACY_HP_PRODUCT = re.compile(
+    r"^[ \t]*(?:Aruba[ \t]+)?(JL\d{3}[A-Z](?:CM)?[ \t]+2930[FM]\b[A-Z0-9+./() \t-]{0,70}[ \t]+Switch)[ \t]*$",
+    re.I | re.MULTILINE,
+)
+LEGACY_HP_CONFIG_HEADER = re.compile(
+    rf"^;[ \t]*J[A-Z]?\d{{3,4}}[A-Z][ \t]+Configuration Editor;[ \t]*Created on release[ \t]+#?({LEGACY_HP_FIRMWARE})\b",
+    re.I | re.MULTILINE,
+)
+LEGACY_HP_IDENTITY_COMMANDS = frozenset(("show version", "show system", "display version"))
+LEGACY_HP_PERMISSION_DENIED = re.compile(r"permission denied|not authorized|authorization failed|access denied", re.I)
+REPORT_TYPES = {"aos-cx": "Aruba AOS-CX", "legacy-hp": LEGACY_HP_PLATFORM, "windows": "Windows", "linux": "Linux"}
 INVENTORY_IDENTITY = {"name": "hostname", "vendor": "vendor", "model": "model"}
 BATCH_WORKERS = 3
+ACTIVE_BATCH_ITEMS = (
+    "SELECT 1 FROM device_report_batch_items r JOIN device_report_batches b ON b.id=r.batch_id "
+    "LEFT JOIN missions m ON m.id=r.mission_id WHERE (r.status IN ('queued','checking') OR m.status='running')"
+)
 HOSTNAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}"
 CONFIG_HOSTNAME = re.compile(rf"^hostname\s+\"?({HOSTNAME})\"?[ \t]*$", re.MULTILINE | re.I)
 CONFIG_LINE = re.compile(r"^(?:Current configuration:|!\s*Version\b|hostname\s+|interface\s+|vlan\s+)", re.MULTILINE | re.I)
@@ -101,9 +139,9 @@ def _redact_config(raw):
     return "\n".join(lines).strip()
 
 
-def _running_config(client):
+def _running_config(client, reader=ssh.command_output):
     try:
-        raw = ssh.command_output(client, "show running-config", max_bytes=512_000).replace("\r\n", "\n")
+        raw = reader(client, "show running-config", max_bytes=512_000).replace("\r\n", "\n")
     except ssh.SwitchError:
         return None, "Running configuration was unavailable. Check the account's permission to run show running-config and the response size."
     if not CONFIG_LINE.search(raw):
@@ -144,6 +182,136 @@ def _read_table(client, command, pattern, fields):
     return [dict(zip(fields, match.groups())) for line in output.splitlines() if (match := pattern.match(line))]
 
 
+def _legacy_hp_output(client, command, *, max_bytes=100_000, interactive=False, expected=None):
+    from paramiko import SSHException
+
+    if not interactive:
+        try:
+            output = ssh.command_output(client, command, max_bytes=max_bytes)
+            output = ssh.ANSI_ESCAPE.sub(b"", output.encode()).decode()
+            if output.strip() and not ssh.COMMAND_FAILURE.search(output) and (expected is None or expected.search(output)):
+                return output
+        except (OSError, SSHException, ssh.SwitchError):
+            pass
+    startup = command if command in LEGACY_HP_IDENTITY_COMMANDS else "no page\n" + command
+    try:
+        output = ssh.command_output(client, startup, shell=True, max_bytes=max_bytes, legacy_hp_welcome=True)
+    except (OSError, SSHException) as exc:
+        raise ssh.SwitchError("The switch could not complete the Legacy HP command session.") from exc
+    return _strip_legacy_hp_prompt(output, command)
+
+
+def _strip_legacy_hp_prompt(output, command):
+    output = ssh.ANSI_ESCAPE.sub(b"", output.encode()).decode()
+    prompt = re.compile(r"^[\w.()/:@-]+[>#](?:\s*(?:no page|" + re.escape(command) + r"))?\s*$")
+    return "\n".join(line for line in output.splitlines() if not prompt.fullmatch(line.strip()))
+
+
+def _legacy_hp_report(client, *, ssh_banner="", inventory_model="", session=None):
+    command_notes = {}
+
+    def read(command, *, max_bytes=100_000, interactive=False, expected=None):
+        try:
+            if session is None:
+                result = _legacy_hp_output(client, command, max_bytes=max_bytes, interactive=interactive, expected=expected)
+            else:
+                result = _strip_legacy_hp_prompt(session(command, max_bytes=max_bytes), command)
+        except (ssh.SwitchError, OSError):
+            command_notes[command] = "session interrupted"
+            raise
+        if LEGACY_HP_PERMISSION_DENIED.search(result):
+            command_notes[command] = "permission denied"
+        elif ssh.COMMAND_FAILURE.search(result):
+            command_notes[command] = "command rejected"
+        elif not result.strip():
+            command_notes[command] = "no output"
+        elif expected is not None and not expected.search(result):
+            command_notes[command] = "unrecognized output"
+        return result
+
+    def optional(command, *, interactive=False, expected=None):
+        try:
+            return read(command, interactive=interactive, expected=expected)
+        except ssh.SwitchError:
+            return ""
+
+    model_hint = LEGACY_HP_PRODUCT.fullmatch(inventory_model)
+    version_text = optional("show version")
+    version = _legacy_hp_version(version_text) or _legacy_hp_version(ssh_banner)
+    if not version and session is None:
+        interactive_version = optional("show version", interactive=True)
+        version = _legacy_hp_version(interactive_version)
+        version_text += "\n" + interactive_version
+    system = optional("show system")
+    if not version:
+        version = _legacy_hp_version(system)
+    if not version and session is None:
+        system = optional("show system", interactive=True) or system
+        version = _legacy_hp_version(system)
+    if not version:
+        if re.search(r"(?im)^[ \t]*(?:AOS-CX|ArubaOS-CX)\b", version_text):
+            raise ssh.SwitchError("Detected Aruba AOS-CX. Select Aruba AOS-CX switch as the report type.")
+        detected = version_text + "\n" + ssh_banner + "\n" + system + "\n" + optional(
+            "display version", interactive=True)
+        if re.search(r"(?im)^[ \t]*(?:(?:HP|HPE)[ \t]+)?Comware(?:[ \t]+Platform)?[ \t]+Software\b", detected):
+            raise ssh.SwitchError("Detected HPE Comware. The Legacy HP reader supports ProCurve and ArubaOS-Switch firmware.")
+        if re.search(r"(?im)^[ \t]*Cisco IOS(?: XE)? Software\b", detected):
+            raise ssh.SwitchError("Detected Cisco IOS. The Legacy HP reader supports ProCurve and ArubaOS-Switch firmware.")
+        if not model_hint:
+            raise ssh.SwitchError("SSH connected, but no supported HP firmware signature was found. "
+                                  "Check the switch model and the product and firmware lines in show version or display version.")
+
+    if session is not None:
+        optional("no page")
+    port_text = optional("show interfaces brief", expected=LEGACY_HP_PORT_ROW)
+    ports = [{"port": port.upper(), "enabled": enabled.lower(), "link": link.lower(), "mode": mode, "vlan": "--"}
+             for port, enabled, link, mode in LEGACY_HP_PORT_ROW.findall(port_text)]
+    vlan_text = optional("show vlans", expected=LEGACY_HP_VLAN_ROW)
+    vlans = [{"id": vlan, "name": name.strip(), "status": status, "interfaces": ""}
+             for vlan, name, status in LEGACY_HP_VLAN_ROW.findall(vlan_text)]
+
+    def read_config(_client, command, *, max_bytes):
+        return read(command, max_bytes=max_bytes, expected=CONFIG_LINE)
+
+    configuration, configuration_error = _running_config(client, read_config)
+    config_header = LEGACY_HP_CONFIG_HEADER.search(configuration or "")
+    if not (ports or vlans or (configuration and (version or config_header))):
+        report_commands = ("show interfaces brief", "show vlans", "show running-config")
+        detail = "; ".join(f"{command} ({command_notes[command]})" for command in report_commands if command in command_notes)
+        message = "The Legacy HP switch returned no usable port, VLAN, or running configuration data."
+        if detail:
+            message += " Command results were " + detail + "."
+        raise ssh.SwitchError(message)
+    identity = server_inventory_report.read_identity(system, {"system name": "hostname", "product name": "model", "model": "model"})
+    product = (LEGACY_HP_PRODUCT.search(version_text) or LEGACY_HP_PRODUCT.search(ssh_banner)
+               or LEGACY_HP_PRODUCT.search(system) or model_hint)
+    if product:
+        identity.setdefault("model", " ".join(product[1].split()))
+        identity["vendor"] = "Aruba"
+    hostname = CONFIG_HOSTNAME.search(configuration or "")
+    if not re.fullmatch(HOSTNAME, identity.get("hostname", "")):
+        identity["hostname"] = hostname[1] if hostname else None
+    if not version or version == "Unknown":
+        version = config_header[1] if config_header else "Unknown"
+    return {"platform": LEGACY_HP_PLATFORM, "version": version, "ports": ports,
+            "vlans": vlans, "configuration": configuration, "configuration_error": configuration_error, **identity}
+
+
+def _legacy_hp_version(text):
+    firmware = re.search(rf"^[ \t]*({LEGACY_HP_FIRMWARE})[ \t]*$", text, re.I | re.MULTILINE)
+    revision = re.search(rf"^[ \t]*Software revision(?:[ \t]*:[ \t]*|[ \t]+)({LEGACY_HP_FIRMWARE})\b",
+                         text, re.I | re.MULTILINE)
+    if revision and (LEGACY_HP_PRODUCT.search(text) or re.search(
+            r"^[ \t]*Status and Counters[ \t]*-[ \t]*General System Information\b", text, re.I | re.MULTILINE)):
+        return revision[1]
+    if re.search(r"^[ \t]*(?:ArubaOS-Switch\b|(?:HP[ \t]+)?ProCurve[ \t]+\w)", text, re.I | re.MULTILINE):
+        return (firmware or revision)[1] if firmware or revision else "Unknown"
+    if firmware and re.search(r"^[ \t]*Image stamp:", text, re.I | re.MULTILINE) and re.search(
+            r"^[ \t]*Boot Image:[ \t]*(?:Primary|Secondary)\b", text, re.I | re.MULTILINE):
+        return firmware[1]
+    return None
+
+
 def _ensure():
     store.ensure(switch_inventory.SCHEMA, "switch_inventory")
     store.ensure(SCHEMA, "device_reports")
@@ -173,17 +341,32 @@ def _host_key_value(row):
     return (row["key_type"], row["key_bytes"]) if row else None
 
 
-def _collect(ip, protected, report_type, host_key=None):
+def _collect(ip, protected, report_type, host_key=None, legacy_ssh=False, inventory_model=""):
     from credential_prompt_windows import open_credentials
 
-    with open_credentials(protected) as login, ssh.connect(*login, target=ip, host_key=host_key) as client:
+    with open_credentials(protected) as login, ssh.connect(*login, target=ip, host_key=host_key,
+                                                           legacy_ssh=legacy_ssh) as client:
         if report_type == "windows":
             return server_inventory_report.windows_report(client)
         if report_type == "linux":
             return server_inventory_report.linux_report(client)
+        if report_type == "legacy-hp":
+            from paramiko import SSHException
+
+            banner = client.get_transport().get_banner() or b""
+            if isinstance(banner, str):
+                banner = banner.encode("utf-8")
+            banner = ssh.ANSI_ESCAPE.sub(b"", banner).decode("utf-8", "replace")
+            with ExitStack() as terminal:
+                try:
+                    session = terminal.enter_context(ssh.legacy_hp_cli(client))
+                except (ssh.SwitchError, SSHException, OSError):
+                    session = None
+                return _legacy_hp_report(client, ssh_banner=banner, inventory_model=inventory_model, session=session)
         version = ssh.command_output(client, "show version")
         if not re.search(r"^\s*(?:AOS-CX|ArubaOS-CX)\s*$", version, re.MULTILINE | re.I):
-            raise ssh.SwitchError("This reader supports Aruba AOS-CX. The device did not identify itself as AOS-CX.")
+            raise ssh.SwitchError("The device did not identify itself as Aruba AOS-CX. "
+                                  "Choose Legacy HP switch for HP ProCurve or ArubaOS-Switch.")
         ports = _read_table(client, "show interface brief", PORT_ROW, ("port", "vlan", "mode", "enabled", "link"))
         vlans = _read_table(client, "show vlan", VLAN_ROW, ("id", "name", "status", "interfaces"))
         configuration, configuration_error = _running_config(client)
@@ -280,8 +463,14 @@ def _finish(mid, report, ip, error, inventory_revision=None):
                        (mid, now, state, error or "The read-only device report is ready."))
 
 
-def _read(mid, device_id, ip, report_type, inventory_revision):
-    link = store.one("SELECT v.credential FROM device_vault_links v JOIN network_switches s ON s.id=v.device_id "
+def _legacy_ssh_enabled(device_id, ip):
+    row = store.one("SELECT legacy_enabled FROM device_ssh_compatibility WHERE device_id=? AND ip=?",
+                    (device_id, ip))
+    return bool(row and row["legacy_enabled"])
+
+
+def _read(mid, device_id, ip, report_type, inventory_revision, legacy_ssh=False):
+    link = store.one("SELECT v.credential,s.model,s.revision FROM device_vault_links v JOIN network_switches s ON s.id=v.device_id "
                      "WHERE v.device_id=? AND v.ip=? AND s.ip=v.ip", (device_id, ip))
     if not link:
         _finish(mid, None, ip, "The device Vault link is no longer available for this IP.")
@@ -289,7 +478,8 @@ def _read(mid, device_id, ip, report_type, inventory_revision):
     protected = bytearray(link["credential"])
     try:
         host_key = _host_key_value(_inventory_host_key(device_id, ip))
-        report = _collect(ip, protected, report_type, host_key)
+        model = (link["model"] or "") if link["revision"] == inventory_revision else ""
+        report = _collect(ip, protected, report_type, host_key, legacy_ssh, model)
         report["type"] = report_type
     except ssh.SwitchError as exc:
         _finish(mid, None, ip, str(exc))
@@ -348,7 +538,8 @@ def register(route, ApiError):
         return {"device": device, "vault_linked": bool(linked), "latest_mission": latest,
                 "report": json.loads(result["report"]) if result else None,
                 "collected_at": result["finished_at"] if result else None, "configuration_attachment": attachment,
-                "ssh_host_key": {"status": host_key_status, "fingerprint": host_key["fingerprint"] if host_key else None}}
+                "ssh_host_key": {"status": host_key_status, "fingerprint": host_key["fingerprint"] if host_key else None},
+                "legacy_ssh_enabled": _legacy_ssh_enabled(device["id"], device["ip"])}
 
     @route("GET", "/api/switches/device/port-config")
     def port_config(req, query, body):
@@ -364,8 +555,10 @@ def register(route, ApiError):
         try:
             if not host_key:
                 raise ssh.SwitchError("Verify the SSH host key in Inventory before loading ports.")
-            ssh.verify_handshake(ip, host_key=host_key)
-            with open_credentials(bytearray(link["credential"])) as login, ssh.connect(*login, target=ip, host_key=host_key) as client:
+            legacy_ssh = _legacy_ssh_enabled(device["id"], ip)
+            ssh.verify_handshake(ip, host_key=host_key, legacy_ssh=legacy_ssh)
+            with open_credentials(bytearray(link["credential"])) as login, ssh.connect(
+                    *login, target=ip, host_key=host_key, legacy_ssh=legacy_ssh) as client:
                 result = ssh.read_port_configuration(client)
         except (OSError, ssh.SwitchError) as exc:
             raise ApiError(409, str(exc) or "Could not read the switch port configuration.") from exc
@@ -382,16 +575,36 @@ def register(route, ApiError):
             raise ApiError(503, "Install the local Vault SSH dependency before verifying devices.")
         return device
 
-    def probe_host_key(ip):
+    @route("POST", "/api/switches/device/ssh-compatibility")
+    def set_ssh_compatibility(req, query, body):
+        local(req)
+        device = get_device(body.get("id"))
+        if body.get("ip") != device["ip"]:
+            raise ApiError(409, "The device IP changed. Reopen its inventory record.")
+        enabled = body.get("legacy_ssh")
+        if not isinstance(enabled, bool):
+            raise ApiError(400, "Choose whether legacy SSH compatibility is enabled for this device.")
+        db = store.con()
+        with db:
+            db.execute("INSERT INTO device_ssh_compatibility(device_id,ip,legacy_enabled) "
+                       "SELECT id,ip,? FROM network_switches WHERE id=? AND ip=? "
+                       "ON CONFLICT(device_id) DO UPDATE SET ip=excluded.ip,legacy_enabled=excluded.legacy_enabled",
+                       (int(enabled), device["id"], device["ip"]))
+            db.execute("INSERT INTO audit(at,actor,action,detail) VALUES(?,?,?,?)",
+                       (time.time(), "operator", "device.ssh_legacy_compatibility", json.dumps(
+                           {"id": device["id"], "ip": device["ip"], "enabled": enabled})))
+        return {"legacy_ssh_enabled": enabled}
+
+    def probe_host_key(device):
         try:
-            return ssh.inspect_host_key(ip)
+            return ssh.inspect_host_key(device["ip"], legacy_ssh=_legacy_ssh_enabled(device["id"], device["ip"]))
         except ssh.SwitchError as exc:
             raise ApiError(409, str(exc)) from exc
 
     @route("POST", "/api/switches/device/host-key/check")
     def check_host_key(req, query, body):
         device = host_key_target(req, body)
-        key = probe_host_key(device["ip"])
+        key = probe_host_key(device)
         return {"key_type": key.get_name(), "fingerprint": ssh.key_fingerprint(key)}
 
     @route("POST", "/api/switches/device/host-key/trust")
@@ -412,7 +625,7 @@ def register(route, ApiError):
             raise ApiError(400, "Enter the SHA256 fingerprint or SSH public host key from a trusted source.")
         device_id, ip = device["id"], device["ip"]
         previous = _inventory_host_key(device_id, ip)
-        key = probe_host_key(ip)
+        key = probe_host_key(device)
         observed = ssh.key_fingerprint(key)
         if not hmac.compare_digest(expected, observed):
             raise ApiError(409, "The verified fingerprint does not match the key the device presented.")
@@ -485,7 +698,8 @@ def register(route, ApiError):
             return active
         try:
             host_key = _host_key_value(_inventory_host_key(device["id"], ip))
-            ssh.verify_handshake(ip, host_key=host_key)
+            legacy_ssh = _legacy_ssh_enabled(device["id"], ip)
+            ssh.verify_handshake(ip, host_key=host_key, legacy_ssh=legacy_ssh)
         except ssh.SwitchError as exc:
             store.audit("operator", "device.ssh_check_blocked", {"id": device["id"], "ip": ip, "reason": str(exc)})
             raise ApiError(409, str(exc)) from exc
@@ -507,14 +721,14 @@ def register(route, ApiError):
                            (mid, now, "created", "The operator started a read-only inventory report."))
                 db.execute("INSERT INTO audit(at,actor,action,detail) VALUES(?,?,?,?)",
                            (now, "operator", "device.read", json.dumps({"id": device["id"], "mission": mid, "type": report_type})))
-            company.spawn(_read, mid, device["id"], ip, report_type, device["revision"],
+            company.spawn(_read, mid, device["id"], ip, report_type, device["revision"], legacy_ssh,
                           daemon=True, name=f"device-read-{mid}").start()
         return {"mission_id": mid, "status": "running"}
 
     def requested_type(body):
         report_type = body.get("type", "aos-cx")
         if not isinstance(report_type, str) or report_type not in REPORT_TYPES:
-            raise ApiError(400, "Choose Windows, Linux, or Aruba AOS-CX.")
+            raise ApiError(400, "Choose Aruba AOS-CX, Legacy HP switch, Windows, or Linux.")
         if body.get("confirmed") is not True:
             raise ApiError(400, "Confirm the read-only report request.")
         return report_type
@@ -581,8 +795,7 @@ def register(route, ApiError):
         with db:
             db.execute("BEGIN IMMEDIATE")
             if batch_id is None:
-                active = db.execute("SELECT 1 FROM device_report_batch_items r LEFT JOIN missions m ON m.id=r.mission_id "
-                                    "WHERE r.status IN ('queued','checking') OR m.status='running' LIMIT 1").fetchone()
+                active = db.execute(ACTIVE_BATCH_ITEMS + " LIMIT 1").fetchone()
                 if active:
                     raise ApiError(409, "Wait for the active report batch to finish before clearing Inventory results.")
                 count = db.execute("SELECT COUNT(*) FROM device_report_batches").fetchone()[0]
@@ -592,9 +805,7 @@ def register(route, ApiError):
                 return {"cleared": count}
             if type(batch_id) is not int or batch_id <= 0:
                 raise ApiError(400, "Choose a valid report batch.")
-            active = db.execute("SELECT 1 FROM device_report_batch_items r LEFT JOIN missions m ON m.id=r.mission_id "
-                                "WHERE r.batch_id=? AND (r.status IN ('queued','checking') OR m.status='running') LIMIT 1",
-                                (batch_id,)).fetchone()
+            active = db.execute(ACTIVE_BATCH_ITEMS + " AND r.batch_id=? LIMIT 1", (batch_id,)).fetchone()
             if active:
                 raise ApiError(409, "Wait for this report batch to finish before removing it.")
             deleted = db.execute("DELETE FROM device_report_batches WHERE id=?", (batch_id,)).rowcount
@@ -651,8 +862,7 @@ def register(route, ApiError):
         db = store.con()
         with db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT 1 FROM device_report_batch_items r LEFT JOIN missions m ON m.id=r.mission_id "
-                          "WHERE r.status IN ('queued','checking') OR m.status='running' LIMIT 1").fetchone():
+            if db.execute(ACTIVE_BATCH_ITEMS + " LIMIT 1").fetchone():
                 raise ApiError(409, "A report batch is already running.")
             checks = batch_requirements(chosen)
             if any(row.get("error") or not row.get("vault_linked") or not row.get("host_key_verified") for row in checks):
@@ -667,7 +877,8 @@ def register(route, ApiError):
 
     def recover():
         _ensure()
-        store.execute("UPDATE device_report_batch_items SET status='blocked',error=? WHERE status IN ('queued','checking')",
+        store.execute("UPDATE device_report_batch_items SET status='blocked',error=? WHERE status IN ('queued','checking') "
+                      "AND batch_id IN (SELECT id FROM device_report_batches)",
                       ("SOCOMEC restarted before collection started. Select the device and run the report again.",))
         rows = store.query("SELECT m.id,r.ip FROM device_read_runs r JOIN missions m ON m.id=r.change_ref WHERE m.status='running'")
         for row in rows:

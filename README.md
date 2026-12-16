@@ -39,6 +39,24 @@ Open `http://127.0.0.1:8800`. The included `restart.sh` is for an existing Linux
 - Device changes must be proposed, reviewed, and approved in the Change workflow. SOCOMEC rechecks the approved baseline before sending commands. A rollback requires separate approval.
 - The optional `tools/nexora_ssh.sh` helper is for authorized Git Bash sessions. It accepts the credential through standard input and requires a trusted `known_hosts` entry; see the project skill under `hermes/`.
 
+## Vault access decisions
+
+Set `NEXORA_OPERATOR_TOKEN` in the SOCOMEC server's launch environment to a separate, randomly generated secret of at least 24 characters. Give it only to operators who decide Vault requests. Use a masked prompt or a secret manager to populate the environment. The server removes this value from its environment before starting workers. In Vault, enter this token when approving or declining a request. The ordinary dashboard token and agent client tokens do not grant this permission.
+
+For the default local Windows installation on port 8800, run `.\tools\start_nexora_with_operator_token.ps1` from the Nexora workspace and enter the token at the masked prompt. The launcher sets it for this server run.
+
+Existing Vault request links retain their IDs. Previously approved requests return to **Awaiting approval** so an operator can confirm them through the new flow. Previously declined requests retain their decision.
+
+## Hourly switch reports
+
+Run `python tools/brampton_port_utilization.py --all-sites --check` to check inventory readiness without opening SSH sessions. Run the same command without `--check` to generate a report for all sites. Reports and the history used to compare switch counters and configurations are saved under `data/runs/brampton-hourly`.
+
+The installed Network Ops Hermes job runs `nexora-brampton-hourly.py` in script-only mode at the top of each hour. Its local wrapper forwards `--all-sites` to the collector and runs under the Windows account that owns the saved Vault links. Keep the wrapper script name when editing the job so its reports remain linked in NEXORA job history.
+
+## Local directory inventory
+
+For the Ask Sean directory connector, create `server/soc_grp_directory.local.json` using a JSON array of `["controller-dns-label", "IPv4 address"]` entries from the approved controller inventory. The installer copies that configuration next to the deployed connector.
+
 ## Tests
 
 Run the focused port-change tests from the repository root:

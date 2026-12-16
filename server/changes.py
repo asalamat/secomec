@@ -56,6 +56,11 @@ CREATE TABLE IF NOT EXISTS change_schedule (
     change_id INTEGER PRIMARY KEY REFERENCES change_requests(id),
     starts_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS change_archive (
+    change_id INTEGER PRIMARY KEY REFERENCES change_requests(id),
+    previous_status TEXT NOT NULL,
+    archived_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS change_port_actions (
     change_id INTEGER PRIMARY KEY REFERENCES change_requests(id),
     device_id INTEGER NOT NULL,
@@ -77,6 +82,8 @@ NEXT = {"pending": ("approved", "declined"),
         "rollback_requested": ("rollback_approved", "rollback_declined"),
         "rollback_declined": ("rollback_requested",),
         "rollback_approved": ("rolled_back",)}
+CLOSED = ("verified", "declined", "rolled_back", "cancelled")
+ARCHIVABLE = CLOSED + ("pending", "needs_details")
 REQUIRED = tuple(field for field in FIELDS if field != "change_window")
 _active_drafts = {}
 _active_drafts_lock = threading.Lock()
@@ -602,30 +609,54 @@ def register(route, ApiError):
         selected = query.get("id")
         if selected and (not selected.isascii() or not selected.isdecimal() or len(selected) > 18):
             raise ApiError(400, "Choose a valid change request.")
-        where = "WHERE c.id=? " if selected else "" if query.get("all") == "1" else "WHERE c.status<>'archived' "
+        archive_only = not selected and query.get("archived") == "1"
+        before = query.get("before")
+        if before is not None and (not archive_only or not re.fullmatch(r"[0-9]{1,19}", before)
+                                   or not 0 < int(before) < 2**63):
+            raise ApiError(400, "Choose a valid archive page.")
+        args = ()
+        if selected:
+            where, args = "WHERE c.id=? ", (int(selected),)
+        elif archive_only:
+            where = "WHERE c.status='archived' "
+            if before is not None:
+                where += "AND c.id<? "
+                args = (int(before),)
+        else:
+            where = "" if query.get("all") == "1" else "WHERE c.status<>'archived' "
         changes = store.query("SELECT c.*,mc.mission_id,r.entry_id AS vault_entry_id,r.target AS vault_target, "
                               "e.name AS evidence_name,e.document_id AS evidence_id,s.starts_at AS scheduled_for, "
                               "p.device_id AS port_device_id,p.ip AS port_ip,p.port AS port_number,"
                               "p.before_json AS port_before,p.desired_json AS port_desired,p.after_json AS port_after, "
                               "COALESCE(i.objective,m.objective) AS execution_objective, "
+                              "a.archived_at,a.previous_status, "
                               "(SELECT MAX(id) FROM change_events WHERE change_id=c.id) AS revision "
                               "FROM change_requests c LEFT JOIN mission_changes mc ON mc.change_id=c.id "
                               "LEFT JOIN missions m ON m.id=mc.mission_id LEFT JOIN change_intake i ON i.change_id=c.id "
                               "LEFT JOIN mission_vault_references r ON r.mission_id=mc.mission_id " +
                               "LEFT JOIN change_evidence e ON e.change_id=c.id " +
                               "LEFT JOIN change_schedule s ON s.change_id=c.id " +
+                              "LEFT JOIN change_archive a ON a.change_id=c.id " +
                               "LEFT JOIN change_port_actions p ON p.change_id=c.id " +
                               where +
-                              "ORDER BY c.id DESC LIMIT 100", (int(selected),) if selected else ())
+                              "ORDER BY c.id DESC LIMIT ?", (*args, 101 if archive_only else 100))
+        next_before = changes[99]["id"] if archive_only and len(changes) > 100 else None
+        changes = changes[:100]
         if changes:
             first_id = changes[-1]["id"]
             by_change = {}
-            for event in store.query("SELECT * FROM change_events WHERE change_id>=? ORDER BY id", (first_id,)):
+            for event in store.query("SELECT * FROM change_events WHERE change_id BETWEEN ? AND ? ORDER BY id",
+                                     (first_id, changes[0]["id"])):
                 by_change.setdefault(event["change_id"], []).append(event)
             for change in changes:
                 change["events"] = [event for event in by_change.get(change["id"], [])
                                     if change["revision"] is not None and event["id"] <= change["revision"]]
                 change["next"] = NEXT.get(change["status"], ())
+                change["can_archive"] = change["status"] in ARCHIVABLE
+                if change["status"] == "archived" and not change["previous_status"]:
+                    previous = next((e for e in reversed(change["events"]) if e["status"] != "archived"), None)
+                    change["previous_status"] = previous["status"] if previous else None
+                change["can_restore"] = change["status"] == "archived" and change["previous_status"] in ARCHIVABLE
                 change["schedule_due"] = (change["status"] == "scheduled" and change["scheduled_for"] is not None
                                           and change["scheduled_for"] <= time.time())
                 vault_entry_id, vault_target = change.pop("vault_entry_id"), change.pop("vault_target")
@@ -674,7 +705,50 @@ def register(route, ApiError):
             active_draft = _active_drafts.get(company.current_slug())
         return {"changes": changes, "active_draft": active_draft, "mission_intake": True,
                 "direct_intake": True, "implementation_lifecycle": True,
-                "scheduled_port_execution": True}
+                "scheduled_port_execution": True, "next_before": next_before}
+
+    @route("POST", "/api/changes/archive")
+    def archive_change(req, query, body):
+        local_request(req)
+        change_id, revision, archive = body.get("id"), body.get("revision"), body.get("archived")
+        if (type(change_id) is not int or not 0 < change_id < 2**63 or type(archive) is not bool
+                or "revision" not in body or
+                (revision is not None and (type(revision) is not int or not 0 < revision < 2**63))):
+            raise ApiError(400, "Choose a valid change request and archive action.")
+        store.ensure(SCHEMA, "changes")
+        db = store.con()
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT c.status,a.previous_status,(SELECT MAX(id) FROM change_events WHERE change_id=c.id) AS revision "
+                "FROM change_requests c LEFT JOIN change_archive a ON a.change_id=c.id WHERE c.id=?", (change_id,),
+            ).fetchone()
+            if not row:
+                raise ApiError(404, "Change request not found.")
+            if row["revision"] != revision:
+                raise ApiError(409, "The change has moved on. Refresh and review the record.")
+            if (row["status"] == "archived") == archive:
+                return {"id": change_id, "status": row["status"]}
+            at = time.time()
+            if archive:
+                if row["status"] not in ARCHIVABLE:
+                    raise ApiError(409, "Cancel or close the change before archiving it.")
+                db.execute("INSERT INTO change_archive(change_id,previous_status,archived_at) VALUES(?,?,?)",
+                           (change_id, row["status"], at))
+                status, note = "archived", "Change moved to Archive."
+            else:
+                status = row["previous_status"]
+                if not status:
+                    previous = db.execute("SELECT status FROM change_events WHERE change_id=? AND status<>'archived' "
+                                          "ORDER BY id DESC LIMIT 1", (change_id,)).fetchone()
+                    status = previous["status"] if previous else None
+                if status not in ARCHIVABLE:
+                    raise ApiError(409, "The archived change has no restorable status.")
+                db.execute("DELETE FROM change_archive WHERE change_id=?", (change_id,))
+                note = "Change restored from Archive."
+            db.execute("UPDATE change_requests SET status=? WHERE id=?", (status, change_id))
+            record(db, change_id, status, note, at)
+        return {"id": change_id, "status": status}
 
     @route("POST", "/api/changes/draft")
     def draft(req, query, body):

@@ -1,0 +1,22 @@
+{
+  "@microsoft/generator-sharepoint": {
+    "whichFolder": "subdir",
+    "solutionName": "sharepoint-switch-view",
+    "environment": "spo",
+    "packageManager": "npm",
+    "useGulp": false,
+    "componentType": "webpart",
+    "template": "none",
+    "componentName": "SwitchInventory",
+    "componentDescription": "Read-only-switch-inventory",
+    "plusBeta": false,
+    "isCreatingSolution": true,
+    "nodeVersion": "26.13.1",
+    "sdksVersions": {},
+    "version": "1.24.1",
+    "libraryName": "sharepoint-switch-view",
+    "libraryId": "b0a27833-e5e6-4146-8569-93fcd91e1aaa",
+    "solutionShortDescription": "sharepoint-switch-view description",
+    "skipFeatureDeployment": true
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/spfx-build/package-solution.schema.json",
+  "solution": {
+    "name": "sharepoint-switch-view-client-side-solution",
+    "id": "b0a27833-e5e6-4146-8569-93fcd91e1aaa",
+    "version": "1.0.0.0",
+    "includeClientSideAssets": true,
+    "skipFeatureDeployment": false,
+    "developer": {
+      "name": "",
+      "websiteUrl": "",
+      "privacyUrl": "",
+      "termsOfUseUrl": "",
+      "mpnId": "Undefined-1.24.1"
+    },
+    "metadata": {
+      "shortDescription": {
+        "default": "Read-only switch and port inventory"
+      },
+      "longDescription": {
+        "default": "Displays saved NEXORA switch reports in a graphical port map."
+      },
+      "screenshotPaths": [],
+      "videoUrl": "",
+      "categories": []
+    },
+    "features": [
+      {
+        "title": "Switch Inventory",
+        "description": "Adds the Switch Inventory web part to this site.",
+        "id": "7d3fb93d-66a9-4609-a066-935972ba856b",
+        "version": "1.0.0.0"
+      }
+    ]
+  },
+  "paths": {
+    "zippedPackage": "solution/sharepoint-switch-view.sppkg"
+  }
+}

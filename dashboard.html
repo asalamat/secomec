@@ -195,7 +195,7 @@ async function api(path, body) {
   const co = S.company ? { 'X-Company': S.company } : {};   // this tab's company, so a switch in another tab cannot redirect a write
   const r = await fetch('/api' + path, body !== undefined ? { method: 'POST', headers: { 'Content-Type': 'application/json', ...co }, body: JSON.stringify(body) } : { headers: co });
   let d; try { d = await r.json(); } catch (e) { throw new Error('Unexpected reply (HTTP ' + r.status + ')'); }
-  if (!d.ok) throw new Error(d.error || 'HTTP ' + r.status);
+  if (!d.ok) throw Object.assign(new Error(d.error || 'HTTP ' + r.status), { status: r.status });
   return d;
 }
 async function apiStream(path, body, onEvent) {
@@ -447,7 +447,7 @@ page('chat', 'Chat', root => {
     const agentMessage = h('div', { class: 'msg agent' });
     const progress = h('span', { class: 'dots' }, 'Starting the agent');
     const streamingText = h('div', { style: 'white-space:pre-wrap;overflow-wrap:anywhere' });
-    let streamed = '';
+    let streamed = '', transient = false;
     agentMessage.append(progress);
     msgs.append(h('div', { class: 'msg you' }, text), agentMessage); msgs.scrollTop = msgs.scrollHeight;
     try {
@@ -465,9 +465,12 @@ page('chat', 'Chat', root => {
           if (!streamingText.isConnected) agentMessage.replaceChildren(streamingText);
         }
       });
+      transient = Boolean(r.transient);
       if (r.left_behind) toast('Left behind: ' + r.left_behind.map(x => x.name + ' (' + x.reason + ')').join('; '), true);
     } catch (e) { fail(e); }
-    sending = false; sendBtn.disabled = false; lastKey = ''; await history(); msgs.scrollTop = msgs.scrollHeight;
+    sending = false; sendBtn.disabled = false;
+    if (!transient) { lastKey = ''; await history(); }
+    msgs.scrollTop = msgs.scrollHeight;
   }
   poll(async () => { if (!S.agents.length) await loadAgents(); if (!cur || !agentBy(cur)) cur = (S.agents[0] || {}).code; drawList(); if (!sending) await history(); }, 3500);
 });
@@ -556,37 +559,39 @@ function notifyMissionChange() {
 }
 page('missions', 'Missions', root => {
   const listEl = h('div', { class: 'col' }), dlg = h('dialog'), openIds = new Set();
+  const archiveView = location.hash === '#missions/archive';
+  const focusedDirectoryId = location.hash.match(/^#missions\/(NX-\d{4,6})\/directory$/)?.[1];
+  let openFocusedDirectory = Boolean(focusedDirectoryId);
+  let listRequest = 0;
   let resumeDraft = location.hash === '#missions/draft';
   let supportsVaultReference = false;
   let supportsChangeEvidence = false;
   let limits = { time: [60], steps: [4] };
   const newMission = h('button', { class: 'btn pri', disabled: true, onclick: () => openLaunch() }, missionDraft() ? 'Resume mission draft' : 'New mission');
   root.append(h('div', { class: 'row' }, h('div', {}, h('h1', {}, 'Missions'), h('p', { class: 'sub' }, 'Assign work to the crew or send a change proposal to ITSM for approval.')), h('div', { class: 'sp' }),
-    newMission), listEl, dlg);
+    archiveView ? null : newMission),
+    h('div', { class: 'row' },
+      h('a', { class: 'btn' + (archiveView ? '' : ' pri'), href: '#missions', 'aria-current': archiveView ? null : 'page' }, 'Mission list'),
+      h('a', { class: 'btn' + (archiveView ? ' pri' : ''), href: '#missions/archive', 'aria-current': archiveView ? 'page' : null }, 'Archive')),
+    listEl, dlg);
   const run = async (m, action, note) => {
-    const { mission } = await api('/missions/action', { id: m.id, action, note });
+    if (action === 'approve' && m.directory_lookup) {
+      openDirectoryLookup(m);
+      return;
+    }
+    const { mission, next_action } = await api('/missions/action', { id: m.id, action, note });
+    if (next_action === 'directory_lookup') {
+      openDirectoryLookup(mission);
+      return;
+    }
     notifyMissionChange();
-    if (mission?.status === 'awaiting_credentials' && !mission.vault_reference?.available) {
+    if (action !== 'archive' && action !== 'restore' && mission?.status === 'awaiting_credentials' &&
+        !mission.directory_lookup && !mission.vault_reference?.available) {
       location.hash = 'vault/mission/' + m.id;
     } else await refresh();
   };
   async function queueVaultApproval(service, purpose, agent, mission = '') {
-    const target = service.trim();
-    if (!target || target.length > 100 || /[\r\n]|\b(?:password|token|secret)\s*[:=]|https?:\/\/[^/\s]+@/i.test(target)) {
-      throw new Error('Enter a service label up to 100 characters without credentials.');
-    }
-    const { issues } = await api('/ops?status=all');
-    const existing = issues.find(row => {
-      if (row.kind !== 'suggestion' || !/^Vault approval [g-z]{12}$/.test(row.summary) || row.agent !== agent) return false;
-      try {
-        const detail = JSON.parse(row.detail);
-        return mission ? detail?.mission === mission : !detail?.mission && detail?.service === target && detail?.purpose === purpose;
-      } catch { return false; }
-    });
-    if (existing) return existing.id;
-    const reference = Array.from(crypto.getRandomValues(new Uint8Array(12)), n => 'ghijklmnopqrstuv'[n & 15]).join('');
-    const result = await api('/ops/add', { kind: 'suggestion', agent, summary: 'Vault approval ' + reference,
-      detail: JSON.stringify({ service: target, purpose, mission }) });
+    const result = await api('/vault/approvals/request', { service: service.trim(), purpose, agent, mission });
     return result.id;
   }
   function requestMissionApproval(mission, step) {
@@ -606,20 +611,34 @@ page('missions', 'Missions', root => {
     dlg.replaceChildren(h('h2', {}, 'Request Vault approval for ' + mission.id), form);
     dlg.showModal();
   }
+  function canRunDirectoryLookup(m) {
+    return m.directory_lookup && m.archived_at == null && m.vault_approval?.status === 'approved' &&
+      ['awaiting_credentials', 'awaiting_approval', 'review', 'stopped', 'delivered'].includes(m.status);
+  }
   function card(m) {
+    const archived = m.archived_at != null;
     const btns = [], B = (l, a, cls, note) => btns.push(h('button', { class: 'btn ' + (cls || ''), onclick: e => act(e.target, async () => {
-      let n = ''; if (note) { n = prompt(note); if (n === null) return; } if (a === 'cancel' && !confirm('Cancel ' + m.id + '?')) return; await run(m, a, n); }) }, l));
-    ({ awaiting_approval: () => {
+      let n = ''; if (note) { n = prompt(note); if (n === null) return; } if (a === 'cancel' && !confirm('Cancel ' + m.id + '?')) return;
+      await run(m, a, n);
+    }, a === 'archive' ? 'Mission archived' : a === 'restore' ? 'Mission restored' : null) }, l));
+    if (!archived && m.directory_lookup) {
+      if (canRunDirectoryLookup(m)) {
+        btns.push(h('button', { class: 'btn pri', onclick: () => openDirectoryLookup(m) }, 'Run directory lookup'));
+      }
+      if (['awaiting_credentials', 'awaiting_approval'].includes(m.status)) B('Cancel', 'cancel', 'bad');
+    } else if (!archived) ({ awaiting_approval: () => {
       if (m.run_preflight) btns.push(h('button', { class: 'btn pri', onclick: () => openLaunch(m) }, 'Copy mission'));
       else B('Approve and run', 'approve', 'pri');
       B('Replan', 'replan'); B('Cancel', 'cancel', 'bad');
     },
        awaiting_credentials: () => B('Cancel', 'cancel', 'bad'), planning: () => B('Cancel', 'cancel', 'bad'), running: () => B('Stop', 'stop', 'bad'),
        review: () => { B('Accept', 'accept', 'pri'); B('Send back', 'send_back', '', 'What should change?'); B('Replan', 'replan'); },
-       stopped: () => { B('Replan', 'replan'); B('Clear', 'clear'); }, cancelled: () => B('Clear', 'clear'), delivered: () => B('Clear', 'clear') }[m.status] || (() => {}))();
-    if (!m.run_preflight) btns.push(h('button', { class: 'btn', onclick: () => openLaunch(m) }, 'Copy mission'));
+       stopped: () => B('Replan', 'replan') }[m.status] || (() => {}))();
+    if (archived) B('Restore', 'restore');
+    else if (m.can_archive) B('Archive', 'archive');
+    if (archived || !m.run_preflight) btns.push(h('button', { class: 'btn', onclick: () => openLaunch(m) }, 'Copy mission'));
     const failedStep = m.steps.find(s => s.status === 'failed' && s.agent);
-    if (failedStep && m.status !== 'awaiting_credentials') {
+    if (!archived && !m.directory_lookup && failedStep && m.status !== 'awaiting_credentials') {
       btns.push(h('button', { class: 'btn', onclick: () => requestMissionApproval(m, failedStep) }, 'Request Vault approval'));
     }
     if (m.change) btns.push(h('a', { class: 'btn pri', href: '#changes/' + m.change.id },
@@ -633,17 +652,51 @@ page('missions', 'Missions', root => {
     return h('div', { class: 'card col' }, h('div', { class: 'row' }, h('strong', {}, m.id), h('span', {}, m.name), h('div', { class: 'sp' }),
       pill(m.change?.status === 'pending' ? 'pending' : m.status, m.change ? 'Change ' + m.change.status.replaceAll('_', ' ') :
         m.status === 'awaiting_credentials' ? 'Waiting for Vault' : null),
+      archived ? h('span', { class: 'mute' }, 'Archived ' + fmtT(m.archived_at)) : null,
       m.time_left_s != null ? h('span', { class: 'mute' }, fmtDur(m.time_left_s) + ' left') : null),
       m.run_preflight ? h('div', { role: 'status', style: 'color:var(--warn)' }, m.run_preflight) : null,
       m.planning_preflight ? h('div', { role: 'status', style: 'color:var(--warn)' }, m.planning_preflight) : null,
       m.vault_approval ? h('a', { href: '#vault/' + m.vault_approval.id }, 'Vault request #' + m.vault_approval.id + ' · ' +
-        ({ open: 'Awaiting approval', fixed: 'Approved', ignored: 'Declined' }[m.vault_approval.status] || m.vault_approval.status)) : null,
+        ({ pending: 'Awaiting approval', approved: 'Approved', declined: 'Declined' }[m.vault_approval.status] || m.vault_approval.status)) : null,
       h('div', { class: 'mute' }, m.objective), m.error ? h('div', { style: 'color:var(--bad)' }, m.error) : null, d,
       m.vault_reference ? h('div', { class: 'row' }, h('a', { href: '#vault' }, 'Operator Vault reference · ' + m.vault_reference.target),
         pill(m.vault_reference.available ? 'ok' : 'pending', m.vault_reference.available ? 'Available' : 'Unavailable')) : null,
       m.result ? h('div', {}, h('button', { class: 'btn', onclick: () => showResult(m) }, 'Read the report')) : null,
-      h('div', { class: 'row' }, h('a', { class: m.status === 'awaiting_credentials' ? 'btn pri' : 'btn', href: '#vault/mission/' + m.id },
+      h('div', { class: 'row' }, archived || m.directory_lookup ? null : h('a', { class: m.status === 'awaiting_credentials' ? 'btn pri' : 'btn', href: '#vault/mission/' + m.id },
         m.status === 'awaiting_credentials' ? 'Link Vault credential' : 'Vault credentials'), btns));
+  }
+  function openDirectoryLookup(m) {
+    const dialog = h('dialog');
+    const token = h('input', { type: 'password', required: true, maxlength: 1024, autocomplete: 'off' });
+    const submit = h('button', { type: 'submit', class: 'btn pri' }, 'Run lookup');
+    const close = h('button', { type: 'button', class: 'btn', onclick: () => dialog.close() }, 'Close');
+    const feedback = h('p', { role: 'status', hidden: true });
+    dialog.append(h('h2', {}, 'Active Directory lookup for ' + m.id),
+      h('form', { class: 'col', onsubmit: event => {
+        event.preventDefault();
+        act(submit, async () => {
+          feedback.hidden = false;
+          feedback.textContent = 'Querying Active Directory. This may take up to a minute.';
+          const request = api('/missions/directory-lookup', { id: m.id, operator_token: token.value });
+          token.value = '';
+          let reply;
+          try { ({ reply } = await request); }
+          catch (error) {
+            feedback.textContent = error.message || 'The directory lookup could not start.';
+            token.focus();
+            return;
+          }
+          if (dialog.open) {
+            dialog.replaceChildren(h('h2', {}, 'Active Directory lookup for ' + m.id),
+              h('p', { style: 'white-space:pre-wrap' }, reply), close);
+          }
+          notifyMissionChange();
+          await refresh();
+        });
+      } }, h('label', { class: 'col' }, 'Vault operator token', token), feedback, h('div', { class: 'row' }, submit, close)));
+    dialog.addEventListener('close', () => { token.value = ''; dialog.remove(); }, { once: true });
+    root.append(dialog);
+    dialog.showModal();
   }
   function showAttempts(m) {
     const status = h('div', { class: 'col', 'aria-live': 'polite' }, 'Loading worker attempts…');
@@ -689,6 +742,9 @@ page('missions', 'Missions', root => {
         'This mission has a linked Vault entry that is currently unavailable. ') + 'The agent receives the reference status only.'))] : []),
       h('div', { style: 'max-height:65vh;overflow:auto' }, md(m.result)),
       h('div', { class: 'row', style: 'margin-top:12px' }, h('div', { class: 'sp' }),
+        canRunDirectoryLookup(m) ? h('button', { class: 'btn pri', onclick: () => {
+          dlg.close(); openDirectoryLookup(m);
+        } }, 'Run directory lookup') : null,
         h('button', { class: 'btn', onclick: () => dlg.close() }, 'Close')));
     dlg.showModal();
   }
@@ -825,7 +881,7 @@ page('missions', 'Missions', root => {
         notifyMissionChange();
         dlg.close();
         if (r.change_id) location.hash = 'changes/' + r.change_id;
-        else if (r.status === 'awaiting_credentials' && !selectedEntry) location.hash = 'vault/mission/' + r.id;
+        else if (r.status === 'awaiting_credentials' && !r.directory_lookup && !selectedEntry) location.hash = 'vault/mission/' + r.id;
         else { toast(r.id + (r.status === 'awaiting_credentials' ? ' is waiting for Vault access' : ' is being planned')); await refresh(); }
       }).finally(() => { planning = false; syncForm(); });
     } }, 'Plan it');
@@ -869,14 +925,25 @@ page('missions', 'Missions', root => {
     dlg.showModal();
     loadVaultEntries();
   }
-  const refresh = poll(async () => {
+  const refresh = async () => {
+    const requested = ++listRequest;
     if (!S.agents.length) await loadAgents();
-    const d = await api('/missions'); limits = d.limits; supportsVaultReference = Boolean(d.vault_references);
+    const d = await api('/missions' + (archiveView ? '?archived=1' : ''));
+    if (requested !== listRequest) return;
+    limits = d.limits; supportsVaultReference = Boolean(d.vault_references);
     supportsChangeEvidence = Boolean(d.change_evidence);
     newMission.disabled = false;
-    listEl.replaceChildren(...(d.missions.length ? d.missions.map(card) : [empty('No missions yet. Press “New mission”.')]));
+    const visibleMissions = focusedDirectoryId ? d.missions.filter(m => m.id === focusedDirectoryId) : d.missions;
+    listEl.replaceChildren(...(visibleMissions.length ? visibleMissions.map(card) :
+      [empty(focusedDirectoryId ? 'This mission is unavailable in the active list.' :
+        archiveView ? 'No archived missions' : 'No missions in the list')]));
+    if (openFocusedDirectory && canRunDirectoryLookup(visibleMissions[0] || {})) {
+      openFocusedDirectory = false;
+      openDirectoryLookup(visibleMissions[0]);
+    }
     if (resumeDraft) { resumeDraft = false; if (missionDraft()) openLaunch(); }
-  }, 4000);
+  };
+  poll(refresh, 4000);
 });
 
 /* ---- traffic ---- */
@@ -929,6 +996,8 @@ page('flow', 'Flow', root => {
   const feed = h('div', { class: 'feed', 'aria-live': 'polite' }), bar = h('div', { class: 'row' });
   const changeActivity = h('div', { class: 'col' });
   const changeSection = h('section', { class: 'card col', hidden: true }, h('h2', {}, 'Change activity'), changeActivity);
+  const scheduledActivity = h('div', { class: 'col', 'aria-live': 'polite' }, empty('Loading scheduled runs…'));
+  const scheduledSection = h('section', { class: 'card col' }, h('h2', {}, 'Scheduled job activity'), scheduledActivity);
   const workStatus = h('p', { class: 'mute' });
   const sel = h('select', { 'aria-label': 'Mission', onchange: () => { mission = sel.value; refresh(); } });
   let mission = location.hash.match(/^#flow\/(NX-\d{4,6})$/)?.[1] || '';
@@ -941,7 +1010,7 @@ page('flow', 'Flow', root => {
   const cardMission = x => x.mission || x.title?.match(/^\[(NX-\d{4,6})\]/)?.[1] || '';
   root.append(h('div', { class: 'row' }, h('div', {}, h('h1', {}, 'Flow'), h('p', { class: 'sub' }, 'Live mission connections, ITSM requests, and recent activity.')),
     h('div', { class: 'sp' }), sel, h('button', { class: 'btn', onclick: () => refresh() }, 'Refresh')),
-    bar, changeSection,
+    bar, changeSection, scheduledSection,
     h('div', { class: 'flow' }, h('div', {}, workStatus, h('div', { class: 'flowbox' }, svg), h('div', { class: 'legend' },
       h('span', {}, h('i', { style: 'border-color:var(--mute);border-top-style:dashed' }), 'Waiting for an agent'),
       h('span', {}, h('i', { style: 'border-color:var(--accent)' }), 'In progress'))),
@@ -1122,6 +1191,32 @@ page('flow', 'Flow', root => {
     try { await tick(); stamp.textContent = '● live · updated ' + hhmmss(Date.now() / 1000); stamp.style.color = ''; }
     catch (e) { stamp.textContent = '⚠ not updating: ' + (e.message || e); stamp.style.color = 'var(--bad)'; if (!bar.contains(stamp)) bar.prepend(stamp); }
   }, 1000);
+  poll(async () => {
+    scheduledSection.hidden = Boolean(mission);
+    if (mission) return;
+    try {
+      const { runs } = await api('/cron/history');
+      const pending = Array.from(requestedScheduledRuns.values()).flatMap(request => {
+        const status = scheduledPending(request.agent, request.job, runs);
+        return status ? [{ ...request, status }] : [];
+      });
+      const signature = JSON.stringify([runs, pending]);
+      if (scheduledActivity.dataset.runs === signature) return;
+      scheduledActivity.dataset.runs = signature;
+      scheduledActivity.replaceChildren(...(runs.length || pending.length ? pending.map(run =>
+        h('div', { class: 'row' }, h('a', { href: scheduledHistoryLink(run.agent, run.job) }, run.name), scheduledStatus(run.status)))
+        .concat(runs.map(run => h('article', { class: 'col' },
+        h('div', { class: 'row' }, h('a', { href: scheduledHistoryLink(run.agent, run.job) }, run.name),
+          scheduledStatus(run.status), h('span', { class: 'mute' }, fmtT(run.finished_at || run.started_at || run.claimed_at))),
+        h('div', { class: 'row' }, scheduledReportLinks(run)),
+        run.error ? h('div', { class: 'mute' }, run.error) : null))) :
+        [empty('No scheduled runs yet.'), h('a', { href: '#schedule' }, 'Open Schedule')]));
+    } catch (error) {
+      if (openUpdatedSchedule(error)) return;
+      delete scheduledActivity.dataset.runs;
+      scheduledActivity.replaceChildren(empty(error.message), h('a', { href: '#schedule' }, 'Open Schedule'));
+    }
+  }, 5000);
   const onStorage = e => { if (e.key === 'nx.mission.changed' && e.newValue?.startsWith(S.company + ':')) refresh(); };
   window.addEventListener('storage', onStorage);
   window.addEventListener('socomec-mission-change', refresh);
@@ -1668,7 +1763,9 @@ page('review', 'Review', root => {
   }
   async function load() { try { data = await api('/ops?status=' + st); draw(); } catch (e) { fail(e); } }
   root.append(h('div', { class: 'row' }, h('div', {}, h('h1', {}, 'Review'), h('p', { class: 'sub' }, 'Everything that went wrong, ran slowly or could be better, in one list, worst first. Agents add to it themselves.')), h('div', { class: 'sp' }),
-    h('button', { class: 'btn', onclick: e => act(e.target, async () => { await api('/ops/harvest', {}); await load(); }, 'Collected the latest from the logs') }, 'Collect now')),
+    h('button', { class: 'btn', onclick: e => act(e.target, async () => {
+      try { await api('/ops/harvest', {}); } finally { await load(); }
+    }, 'Collected the latest from the logs') }, 'Collect now')),
     summary, h('div', { class: 'row' }, ...stBtns, kindSel), h('div', { class: 'row' }, addSum, h('button', { class: 'btn', onclick: e => addSum.value.trim() && act(e.target, async () => { await api('/ops/add', { summary: addSum.value, kind: 'suggestion', agent: 'operator' }); addSum.value = ''; await load(); }, 'Added') }, 'Add')), list);
   poll(load, 20000);
 });
@@ -1788,20 +1885,130 @@ page('customers', 'Customers', root => {
 });
 
 /* ---- schedule ---- */
+const requestedScheduledRuns = new Map();
+function matchesScheduledRun(run, request) {
+  return run.agent === request.agent && run.job === request.job &&
+    (run.claimed_at || run.started_at || 0) >= request.at - 1;
+}
+function openUpdatedSchedule(error) {
+  if (error.status !== 404 || location.port !== '8800' || !['127.0.0.1', 'localhost'].includes(location.hostname)) return false;
+  const updated = new URL(location.href);
+  updated.port = '8801';
+  location.replace(updated.href);
+  return true;
+}
+function scheduledPending(agent, job, runs = []) {
+  const key = agent + '/' + job;
+  const request = requestedScheduledRuns.get(key);
+  if (!request) return null;
+  const recorded = runs.some(run => matchesScheduledRun(run, request));
+  if (recorded || Date.now() / 1000 - request.at > 315) {
+    requestedScheduledRuns.delete(key);
+    return null;
+  }
+  return request.status;
+}
+function scheduledHistoryLink(agent, id) {
+  return '#schedule/' + encodeURIComponent(agent) + '/' + encodeURIComponent(id);
+}
+function scheduledStatus(status) {
+  const names = { completed: 'Completed', ok: 'Completed', running: 'Running', claimed: 'Starting',
+    queued: 'Queued', pending: 'Queued', failed: 'Failed', error: 'Failed', missed: 'Missed', timed_out: 'Timed out',
+    canceled: 'Cancelled', cancelled: 'Cancelled' };
+  const style = ['completed', 'ok'].includes(status) ? 'ok' : ['failed', 'error', 'missed', 'timed_out'].includes(status) ? 'failed' : 'strain';
+  return status ? pill(style, names[status] || status.replaceAll('_', ' ')) : '–';
+}
+function scheduledReportLinks(run) {
+  return run.report_url ? [
+    h('a', { href: run.report_url, target: '_blank', rel: 'noopener' }, 'Full report'),
+    h('a', { href: run.recommendations_url, target: '_blank', rel: 'noopener' }, 'Recommendations'),
+  ] : [];
+}
 page('schedule', 'Schedule', root => {
   const st = h('div', { class: 'pill' }), body = h('div', {});
-  root.append(h('div', { class: 'row' }, h('div', {}, h('h1', {}, 'Schedule'), h('p', { class: 'sub' }, 'Standing orders: jobs the crew runs by themselves.')), h('div', { class: 'sp' }), st), body);
+  const selection = location.hash.match(/^#schedule\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/);
+  const history = h('section', { class: 'card col', hidden: !selection, 'aria-live': 'polite' }, empty('Loading run history…'));
+  const runNotice = h('div', { class: 'row', role: 'status', 'aria-live': 'polite' });
+  let offset = 0;
+  root.append(h('div', { class: 'row' }, h('div', {}, h('h1', {}, 'Schedule'), h('p', { class: 'sub' }, 'Scheduled jobs and run history.')), h('div', { class: 'sp' }), st), runNotice, body, history);
   const doit = (j, a, ok) => e => act(e.target, async () => { await api('/cron/action', { agent: j.agent, id: j.id, action: a }); await refresh(); }, ok);
+  const runJob = (j, event) => act(event.target, async () => {
+    if (scheduledPending(j.agent, j.id)) return;
+    const key = j.agent + '/' + j.id;
+    const request = { at: Date.now() / 1000, status: 'claimed', agent: j.agent, job: j.id, name: j.name };
+    requestedScheduledRuns.set(key, request);
+    runNotice.replaceChildren(h('strong', {}, j.name), scheduledStatus('claimed'));
+    const link = scheduledHistoryLink(j.agent, j.id);
+    if (location.hash === link) await refresh();
+    else location.hash = link;
+    try {
+      await api('/cron/action', { agent: j.agent, id: j.id, action: 'run' });
+      request.status = 'queued';
+      if (location.hash === link) await refresh();
+    } catch (error) {
+      const params = new URLSearchParams({ agent: j.agent, id: j.id });
+      const actual = await api('/cron/history?' + params).catch(() => null);
+      if (actual?.runs.some(run => matchesScheduledRun(run, request))) {
+        if (location.hash === link) await refresh();
+        return;
+      }
+      requestedScheduledRuns.delete(key);
+      runNotice.replaceChildren(h('strong', {}, j.name), scheduledStatus('failed'), h('span', {}, error.message));
+      throw error;
+    }
+  }, 'Run requested');
+  async function showHistory() {
+    if (!selection) return;
+    const [, agent, id] = selection;
+    const pageOffset = offset;
+    const { job, runs, more } = await api('/cron/history?' + new URLSearchParams({ agent, id, offset }));
+    if (offset !== pageOffset) return;
+    const pending = scheduledPending(agent, id, offset === 0 ? runs : []);
+    const latest = offset === 0 ? runs[0] : null;
+    const currentStatus = pending || latest?.status;
+    if (currentStatus) {
+      const active = ['pending', 'queued', 'claimed', 'running'].includes(currentStatus);
+      const runButton = [...body.querySelectorAll('button[data-run-job]')].find(button => button.dataset.runJob === agent + '/' + id);
+      if (runButton && active) runButton.disabled = true;
+      runNotice.replaceChildren(h('strong', {}, job.name), scheduledStatus(currentStatus),
+        latest && !pending ? h('span', { class: 'mute' }, fmtT(latest.finished_at || latest.started_at || latest.claimed_at)) : null,
+        latest && !pending ? scheduledReportLinks(latest) : null);
+    }
+    const signature = JSON.stringify([offset, job.model, runs, more, pending]);
+    if (history.dataset.runs === signature) return;
+    history.dataset.runs = signature;
+    const rows = runs.map(run => h('tr', {}, h('td', {}, fmtT(run.started_at || run.claimed_at)),
+      h('td', {}, fmtT(run.finished_at)), h('td', {}, scheduledStatus(run.status)),
+      h('td', {}, h('div', { class: 'row' }, scheduledReportLinks(run)),
+        run.error ? h('div', { class: 'mute' }, run.error) : null)));
+    history.replaceChildren(h('h2', {}, job.name + ' history'),
+      h('div', { class: 'row' }, h('span', {}, job.script_only ? 'Model: None (local script)' : 'Model: ' + (job.model || 'profile default')),
+        h('a', { href: '#flow' }, 'View recent runs in Flow'), pending ? scheduledStatus(pending) : null),
+      runs.length ? h('table', {},
+        h('thead', {}, h('tr', {}, ['Started', 'Finished', 'Status', 'Output'].map(title => h('th', {}, title)))),
+        h('tbody', {}, rows)) :
+        empty('No runs recorded yet.'),
+      h('div', { class: 'row' }, offset > 0 ? h('button', { class: 'btn', onclick: () => { offset -= 25; refresh(); } }, 'Newer runs') : null,
+        more ? h('button', { class: 'btn', onclick: () => { offset += 25; refresh(); } }, 'Older runs') : null));
+  }
   const refresh = poll(async () => {
+    if (!selection && location.port === '8800' && ['127.0.0.1', 'localhost'].includes(location.hostname)) {
+      try { await api('/cron/history'); } catch (error) { if (openUpdatedSchedule(error)) return; }
+    }
     const d = await api('/cron'), live = d.jobs.filter(j => j.live).length;
     st.className = 'pill ' + (d.scheduler.running ? 'ok' : 'failed'); st.textContent = d.scheduler.running ? 'Scheduler running · heartbeat ' + d.scheduler.heartbeat_s + 's ago' : 'Scheduler stopped';
     body.replaceChildren(d.jobs.length ? h('div', { class: 'card' }, h('p', { class: 'mute' }, 'LIVE ' + live + ' of ' + d.jobs.length), h('table', {}, h('thead', {}, h('tr', {}, ['Job', 'Agent', 'When', 'Next', 'Last', ''].map(x => h('th', {}, x)))),
       h('tbody', {}, d.jobs.map(j => h('tr', {}, h('td', {}, h('strong', {}, j.name), h('div', { class: 'mute' }, (j.prompt || '').slice(0, 90))), h('td', {}, j.agent_name), h('td', {}, j.english),
         h('td', {}, fmtT(j.next_run_at)), h('td', {}, j.last_run_at ? fmtT(j.last_run_at) + ' · ' + (j.last_status || '') : '–'),
-        h('td', { class: 'row' }, h('button', { class: 'btn', onclick: doit(j, 'run', 'Asked to run it') }, 'Run'), h('button', { class: 'btn', onclick: doit(j, j.live ? 'pause' : 'resume') }, j.live ? 'Pause' : 'Resume'),
+        h('td', { class: 'row' }, h('button', { class: 'btn', 'data-run-job': j.agent + '/' + j.id,
+          disabled: Boolean(scheduledPending(j.agent, j.id)), onclick: event => runJob(j, event) }, 'Run'),
+          h('a', { class: 'btn', href: scheduledHistoryLink(j.agent, j.id) }, 'History'), h('button', { class: 'btn', onclick: doit(j, j.live ? 'pause' : 'resume') }, j.live ? 'Pause' : 'Resume'),
           h('button', { class: 'btn bad', onclick: e => confirm('Delete ' + j.name + '?') && doit(j, 'delete', 'Deleted')(e) }, 'Delete'))))))) :
       empty('No scheduled jobs yet. Ask an agent in Chat for something recurring, for example “every morning at 8, brief me on what matters”.'));
-  }, 10000);
+    try { await showHistory(); } catch (error) {
+      if (!openUpdatedSchedule(error)) { delete history.dataset.runs; history.replaceChildren(empty(error.message)); }
+    }
+  }, selection ? 2000 : 10000);
 });
 
 /* ---- fleet: hire, rename, remove, models, portraits, team ---- */
@@ -2016,6 +2223,29 @@ function companyCard() {
       h('button', { class: 'btn', onclick: () => newCompany().catch(fail) }, 'New company…'),
       c.slug !== 'main' ? h('button', { class: 'btn bad', onclick: e => { if (!confirm('Hide "' + c.name + '" from the list? Nothing is deleted; its folders stay on disk.')) return; act(e.target, async () => { await api('/companies/archive', { slug: c.slug }); await switchCompany('main'); }); } }, 'Hide this company') : null));
 }
+page('rag', 'Ask Sean RAG', root => {
+  const frame = h('iframe', {
+    title: 'Ask Sean RAG',
+    src: 'http://127.0.0.1:8321/ask-sean',
+    referrerpolicy: 'strict-origin',
+    style: 'display:block;width:100%;height:calc(100vh - 230px);min-height:650px;border:0;border-radius:var(--r);background:#fff'
+  });
+  const chat = h('button', { class: 'btn pri', 'aria-pressed': 'true', onclick: () => select('chat') }, 'Ask Sean');
+  const manage = h('button', { class: 'btn', 'aria-pressed': 'false', onclick: () => select('manage') }, 'Knowledge management');
+  const users = h('button', { class: 'btn', 'aria-pressed': 'false', onclick: () => select('users') }, 'User administration');
+  function select(which) {
+    const selected = { chat: ['http://127.0.0.1:8321/ask-sean', 'Ask Sean chat'], manage: ['http://127.0.0.1:8321/admin/sources', 'Ask Sean knowledge management'], users: ['http://127.0.0.1:8321/admin/users', 'Ask Sean user administration'] }[which];
+    frame.src = selected[0];
+    frame.title = selected[1];
+    for (const [key, button] of [['chat', chat], ['manage', manage], ['users', users]]) {
+      const active = key === which;
+      button.className = 'btn' + (active ? ' pri' : '');
+      button.setAttribute('aria-pressed', String(active));
+    }
+  }
+  root.append(h('div', { class: 'row' }, h('div', {}, h('h1', {}, 'Ask Sean RAG'), h('p', { class: 'sub' }, 'Chat with the knowledge base or manage its sources and users from this panel. Sign in with your RAG account inside the selected view.')), h('div', { class: 'sp' }), chat, manage, users), frame);
+});
+
 page('switches', 'Network inventory', root => {
   const labels = { ip: 'Management IP', name: 'Name', site: 'Location', vendor: 'Vendor', model: 'Model' };
   const fields = Object.keys(labels);
@@ -2025,7 +2255,8 @@ page('switches', 'Network inventory', root => {
   const results = h('div', { class: 'card col' }, 'Loading network inventory…');
   const count = h('span', { class: 'mute', role: 'status' });
   const selectedDevices = new Map();
-  const reportTypes = { 'aos-cx': 'Aruba AOS-CX switch', windows: 'Windows server', linux: 'Linux server' };
+  const reportTypes = { 'aos-cx': 'Aruba AOS-CX switch', 'legacy-hp': 'Legacy HP switch',
+    windows: 'Windows server', linux: 'Linux server' };
   const batchType = h('select', { 'aria-label': 'Batch report type' },
     Object.entries(reportTypes).map(([value, label]) => h('option', { value }, label)));
   const selectionCount = h('span', { class: 'mute', role: 'status' }, '0 selected');
@@ -2054,6 +2285,7 @@ page('switches', 'Network inventory', root => {
   const batchStart = h('button', { class: 'btn pri', disabled: true, onclick: () => reviewSelectedDevices(false) }, 'Collect reports');
   const batchReview = h('button', { class: 'btn', disabled: true, onclick: () => reviewSelectedDevices(true) }, 'Review device setup');
   const clearSelection = h('button', { class: 'btn', disabled: true, onclick: () => { selectedDevices.clear(); render(); } }, 'Clear selection');
+  const removeSelected = h('button', { class: 'btn bad', disabled: true, onclick: () => removeInventory([...selectedDevices].map(([id, ip]) => ({ id, ip }))) }, 'Remove selected');
   const editor = h('dialog');
   const batchSetupDialog = h('dialog', { style: 'width:min(900px,90vw)', 'aria-labelledby': 'batch-setup-title' });
   const deviceDialog = h('dialog', { style: 'width:min(960px,90vw)', 'aria-labelledby': 'inventory-device-title' });
@@ -2241,7 +2473,7 @@ page('switches', 'Network inventory', root => {
       return h('button', { type: 'button', class: 'btn switch-port', 'data-link': state, 'aria-pressed': 'false',
         onclick: event => {
           buttons.forEach(button => button.setAttribute('aria-pressed', String(button === event.currentTarget)));
-          const start = lines.findIndex(line => line.trimEnd() === 'interface ' + port.port);
+          const start = lines.findIndex(line => line.trimEnd().toLowerCase() === 'interface ' + port.port.toLowerCase());
           const stanza = [];
           if (start !== -1) {
             stanza.push(lines[start]);
@@ -2317,10 +2549,10 @@ page('switches', 'Network inventory', root => {
           setTimeout(() => URL.revokeObjectURL(url), 1000);
         }) }, 'Download running configuration (.txt)') : null;
         const suggestedReport = item.rdp || /\bwindows\b/i.test(item.model) ? 'windows' :
-          /\b(linux|ubuntu|debian|rhel|centos|rocky|suse)\b/i.test(item.model) ? 'linux' : 'aos-cx';
+          /\b(linux|ubuntu|debian|rhel|centos|rocky|suse)\b/i.test(item.model) ? 'linux' :
+          /\b(?:procurve|arubaos-switch|legacy hp)\b/i.test([item.vendor, item.model].join(' ')) ? 'legacy-hp' : 'aos-cx';
         selectedReport ??= report?.type || suggestedReport;
-        const reportType = h('select', { 'aria-label': 'Report type', disabled: latest?.status === 'running',
-          onchange: event => { selectedReport = event.currentTarget.value; } },
+        const reportType = h('select', { 'aria-label': 'Report type', disabled: latest?.status === 'running' },
           Object.entries(reportTypes).map(([key, label]) => h('option', { value: key, selected: key === selectedReport }, label)));
         const link = h('button', { class: 'btn', disabled: true, onclick: event => act(event.currentTarget, async () => {
           await api('/switches/device/credential', { id: item.id, entry_id: entries.value });
@@ -2328,10 +2560,25 @@ page('switches', 'Network inventory', root => {
         }) }, 'Save device Vault link');
         entries.addEventListener('change', () => { link.disabled = !entries.value; });
         const readiness = h('p', { class: 'mute', role: 'status', hidden: !previousError || resolvedKeyError }, previousError);
-        const configurePorts = h('button', { class: 'btn', disabled: keyMissing || !data.vault_linked,
+        const canConfigurePorts = () => selectedReport === 'aos-cx' && (!report || report.platform === 'Aruba AOS-CX');
+        const configurePorts = h('button', { class: 'btn', disabled: keyMissing || !data.vault_linked || !canConfigurePorts(),
           onclick: event => act(event.currentTarget, () => openPortEditor()) }, 'Configure ports');
+        reportType.addEventListener('change', () => {
+          selectedReport = reportType.value;
+          configurePorts.disabled = keyMissing || !data.vault_linked || !canConfigurePorts();
+        });
+        const legacyCompatibility = h('div', { class: 'row' },
+          h('span', { class: 'mute' }, data.legacy_ssh_enabled
+            ? 'Legacy SSH is enabled for this device only (SHA-1 algorithms may be used).'
+            : 'Legacy SSH is off by default.'),
+          h('button', { class: 'btn', onclick: event => act(event.currentTarget, async () => {
+            const enable = !data.legacy_ssh_enabled;
+            if (enable && !confirm('Enable legacy SSH compatibility for ' + item.ip + ' only? This permits the older diffie-hellman-group14-sha1 key exchange and ssh-rsa signatures when the switch requires them. Host-key verification remains required.')) return;
+            await api('/switches/device/ssh-compatibility', { id: item.id, ip: item.ip, legacy_ssh: enable });
+            await refreshDevice();
+          }) }, data.legacy_ssh_enabled ? 'Disable legacy SSH' : 'Enable legacy SSH for this device'));
         const read = h('button', { class: 'btn pri', disabled: keyMissing || !data.vault_linked || latest?.status === 'running', onclick: async event => {
-          const nameSync = selectedReport === 'aos-cx'
+          const nameSync = ['aos-cx', 'legacy-hp'].includes(selectedReport)
             ? '\n\nInventory updates the name, vendor, and model when the switch reports them. The redacted configuration is saved in company Knowledge.'
             : '';
           if (!confirm(`Collect a read-only ${reportTypes[selectedReport]} report for ${item.ip} over SSH?${nameSync}`)) return;
@@ -2367,6 +2614,7 @@ page('switches', 'Network inventory', root => {
               onclick: () => verifyDeviceHostKey(item, !keyMissing, () => refreshDevice(true)) }, 'Verify SSH host key'),
             h('span', { class: 'mute' }, keyMissing ? 'Verification required before collecting a report.' :
               hostKey.status === 'local' ? 'Trusted by Windows SSH known_hosts.' : 'Trusted in Inventory · ' + hostKey.fingerprint)) : null,
+          legacyCompatibility,
           h('div', { class: 'row' }, h('label', { class: 'row' }, 'Report type', reportType), read,
             configurePorts,
             latest ? h('a', { href: '#flow/' + latest.id }, latest.id + ' · ' + (latest.error ? 'Read failed' : latest.status.replaceAll('_', ' '))) : null),
@@ -2469,6 +2717,25 @@ page('switches', 'Network inventory', root => {
     render();
   }
 
+  async function removeInventory(devices) {
+    if (!devices.length || batchActive || batchLaunching) return;
+    const labels = devices.map(({ id, ip }) => {
+      const item = switches.find(device => device.id === id);
+      return `${item?.name || 'Unnamed device'} (${ip})`;
+    });
+    const shown = labels.slice(0, 12).join('\n');
+    const remainder = labels.length > 12 ? `\n…and ${labels.length - 12} more` : '';
+    if (!confirm(`Remove ${devices.length} device${devices.length === 1 ? '' : 's'} from Network inventory?\n\n${shown}${remainder}\n\nThis removes device Vault links and trusted inventory host keys. Completed reports remain in Changes history.`)) return;
+    try {
+      const result = await api('/switches/remove', { devices, confirmed: true });
+      for (const { id } of devices) selectedDevices.delete(id);
+      await refresh();
+      toast(`Removed ${fmtN(result.removed)} device${result.removed === 1 ? '' : 's'} from inventory.`);
+    } catch (error) {
+      toast(error.message, true);
+    }
+  }
+
   function edit(current) {
     const inputs = Object.fromEntries(fields.map(field => [field, h('input', {
       value: current?.[field] || '', maxlength: 120, required: field === 'ip', autocomplete: 'off',
@@ -2565,7 +2832,8 @@ page('switches', 'Network inventory', root => {
         } })),
       ...fields.map(field => h('td', {}, field === 'ip' ? h('button', { class: 'btn', onclick: () => openDevice(item) }, item.ip) : item[field] || '—')),
       h('td', { title: item.scanned_at ? fmtT(item.scanned_at) : null }, observedPorts(item) || '—'),
-      h('td', {}, h('button', { class: 'btn', 'aria-label': 'Edit device ' + item.ip, onclick: () => edit(item) }, 'Edit'))));
+      h('td', { class: 'row' }, h('button', { class: 'btn', 'aria-label': 'Edit device ' + item.ip, onclick: () => edit(item) }, 'Edit'),
+        h('button', { class: 'btn bad', 'aria-label': 'Remove device ' + item.ip, disabled: batchActive || batchLaunching, onclick: () => removeInventory([{ id: item.id, ip: item.ip }]) }, 'Remove'))));
     const table = h('table', { 'aria-label': 'Device inventory' },
       h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, selectPage), ...fields.map(field => h('th', { scope: 'col' }, labels[field])),
         h('th', { scope: 'col' }, 'Last observed ports'), h('th', { scope: 'col' }, 'Actions'))),
@@ -2580,6 +2848,7 @@ page('switches', 'Network inventory', root => {
     batchStart.disabled = batchActive || batchLaunching || !selectedDevices.size;
     batchReview.disabled = batchActive || batchLaunching || !selectedDevices.size;
     clearSelection.disabled = !selectedDevices.size;
+    removeSelected.disabled = batchActive || batchLaunching || !selectedDevices.size;
     selectionCount.textContent = fmtN(selectedDevices.size) + ' selected';
   }
 
@@ -2704,7 +2973,7 @@ page('switches', 'Network inventory', root => {
     ' column. Optional columns are ', h('code', {}, 'name,location,vendor,model'), '.'), h('div', { class: 'row' }, file, importButton));
   root.append(h('div', { class: 'row' }, h('h1', {}, 'Network inventory'), h('div', { class: 'sp' }), addButton),
     discovery, csvForm, h('div', { class: 'row' }, search, locationFilter, count),
-    h('div', { class: 'row' }, selectionCount, clearSelection, h('div', { class: 'sp' }),
+    h('div', { class: 'row' }, selectionCount, clearSelection, removeSelected, h('div', { class: 'sp' }),
       h('label', { class: 'row' }, 'Report type', batchType), batchReview, batchStart, batchStatus),
     batchResults, results, editor, batchSetupDialog, deviceDialog, deviceVaultDialog, deviceHostKeyDialog, locations);
   refresh().catch(error => results.replaceChildren(empty(error.message === 'Not found' ?
@@ -2714,6 +2983,7 @@ page('switches', 'Network inventory', root => {
 
 page('changes', 'Changes', root => {
   const selected = location.hash.match(/^#changes\/(\d+)$/)?.[1];
+  const archiveView = location.hash === '#changes/archive';
   const labels = { drafting: 'ITSM drafting', needs_details: 'Needs details',
     pending: 'Awaiting approval', approved: 'Approved', declined: 'Declined', applied: 'Applied',
     scheduled: 'Scheduled', implementing: 'Manual implementation · awaiting result', rollback_requested: 'Rollback awaiting approval',
@@ -2734,8 +3004,11 @@ page('changes', 'Changes', root => {
     'Remove schedule' : status === 'scheduled' && change.port_execution ?
       scheduledPortExecution ? 'Schedule automatic execution' : 'Schedule for later' : actionLabels[status];
   const changesList = h('div', { class: 'col', 'aria-live': 'polite' });
+  const archivePagination = h('div', { class: 'row' });
+  const archivePages = [null];
   const decision = h('dialog');
   let lastList;
+  let listRequest = 0;
   let directIntake = false;
   let scheduledPortExecution = false;
   let submitting = false;
@@ -2774,7 +3047,7 @@ page('changes', 'Changes', root => {
   const objective = h('textarea', { maxlength: 4000, required: true, rows: 4,
     placeholder: 'Describe the exact requested change and any known constraints.' });
   const submit = h('button', { type: 'submit', class: 'btn pri', disabled: true }, 'Draft with ITSM');
-  const form = h('form', { class: 'card col', hidden: Boolean(selected), onsubmit: e => {
+  const form = h('form', { class: 'card col', hidden: Boolean(selected) || archiveView, onsubmit: e => {
     e.preventDefault();
     if (!directIntake || submitting) return;
     submitting = true;
@@ -2891,6 +3164,9 @@ page('changes', 'Changes', root => {
       h('strong', {}, '#' + change.id + ' · ' + change.title), h('div', { class: 'sp' }),
       pill(tone, change.schedule_due ? (change.port_execution ? 'Ready to execute' : 'Ready to start') :
         change.status === 'implementing' && change.port_execution ? 'SOCOMEC executing' : labels[change.status])),
+    change.status === 'archived' && change.previous_status ? h('div', { class: 'mute' },
+      'Previous status · ' + (labels[change.previous_status] || change.previous_status) +
+      (change.archived_at != null ? ' · ' + fmtT(change.archived_at) : '')) : null,
     change.status === 'scheduled' ? h('div', { class: 'mute' },
       (change.port_execution ? 'Scheduled execution · ' : 'Scheduled start · ') + formatLocalExecutionTime(change.scheduled_for)) : null,
     change.port_execution ? h('p', { class: 'mute' }, `Inventory port change · ${change.port_execution.ip} · ${change.port_execution.port}`) : null,
@@ -2913,7 +3189,13 @@ page('changes', 'Changes', root => {
       ...planFields(change),
       h('ul', {}, change.events.map(event => h('li', {}, fmtT(event.at) + ' · ' + labels[event.status],
         event.note ? h('div', { style: 'white-space:pre-wrap;overflow-wrap:anywhere' }, event.note) : null)))),
-    h('div', { class: 'row' }, change.port_execution?.ready ? h('button', { class: 'btn pri',
+    h('div', { class: 'row' },
+    change.can_archive || change.can_restore ? h('button', { class: 'btn', onclick: e => act(e.currentTarget, async () => {
+      await api('/changes/archive', { id: change.id, revision: change.revision, archived: change.can_archive });
+      notifyMissionChange();
+      await refresh();
+    }, change.can_archive ? 'Change archived' : 'Change restored') }, change.can_archive ? 'Archive' : 'Restore') : null,
+    change.port_execution?.ready ? h('button', { class: 'btn pri',
       onclick: () => runPortChange(change) }, 'Execute now · apply port change') : null,
     change.port_execution?.retry_ready ? h('button', { class: 'btn pri',
       onclick: () => runPortChange(change, false, true) }, 'Retry approved port change') : null,
@@ -2936,21 +3218,45 @@ page('changes', 'Changes', root => {
         ['latest_evidence', change.events.at(-1)?.note || '']])))) }, 'Review with ITSM')));
   }
   async function refresh() {
-    const result = await api('/changes' + (selected ? '?id=' + selected : ''));
+    const requested = ++listRequest;
+    const before = archivePages.at(-1);
+    const query = selected ? '?id=' + selected : archiveView ? '?archived=1' + (before ? '&before=' + before : '') : '';
+    const result = await api('/changes' + query);
+    if (requested !== listRequest) return;
     directIntake = Boolean(result.direct_intake);
     scheduledPortExecution = Boolean(result.scheduled_port_execution);
     if (!submitting) submit.disabled = !directIntake;
-    const visibleChanges = result.changes.filter(change => selected || change.status !== 'archived');
-    const tag = JSON.stringify(visibleChanges.map(change => [change.revision, change.vault_reference, change.schedule_due, change.description_execution, change.port_execution]));
+    if (archiveView) {
+      if (!result.changes.length && archivePages.length > 1) {
+        archivePages.pop();
+        return refresh();
+      }
+      archivePagination.replaceChildren(
+        h('button', { class: 'btn', disabled: archivePages.length === 1, onclick: e => act(e.currentTarget, async () => {
+          archivePages.pop();
+          await refresh();
+        }) }, 'Previous'),
+        h('button', { class: 'btn', disabled: !result.next_before, onclick: e => act(e.currentTarget, async () => {
+          archivePages.push(result.next_before);
+          await refresh();
+        }) }, 'Next'));
+    }
+    const visibleChanges = result.changes;
+    const tag = JSON.stringify(visibleChanges.map(change => [change.id, change.revision, change.status, change.vault_reference,
+      change.schedule_due, change.description_execution, change.port_execution]));
     if (tag === lastList) return;
     lastList = tag;
     changesList.replaceChildren(...(visibleChanges.length ? visibleChanges.map(card) :
-      [empty(selected ? 'Change #' + selected + ' was not found for this company.' : 'No change requests')]));
+      [empty(selected ? 'Change #' + selected + ' was not found for this company.' :
+        archiveView ? 'No archived changes' : 'No change requests')]));
   }
   root.append(h('div', { class: 'row' }, h('h1', {}, selected ? 'Change #' + selected : 'Changes'),
-    selected ? h('a', { href: '#changes' }, 'All changes') : null), h('p', { class: 'sub' },
-    'Describe the change. ITSM drafts the proposal for you to approve or edit.'),
-  changesList, form, decision);
+    selected ? h('a', { href: '#changes' }, 'Change list') : null),
+    selected ? null : h('div', { class: 'row' },
+      h('a', { class: 'btn' + (archiveView ? '' : ' pri'), href: '#changes', 'aria-current': archiveView ? null : 'page' }, 'Change list'),
+      h('a', { class: 'btn' + (archiveView ? ' pri' : ''), href: '#changes/archive', 'aria-current': archiveView ? 'page' : null }, 'Archive')),
+    archiveView ? null : h('p', { class: 'sub' }, 'Describe the change. ITSM drafts the proposal for you to approve or edit.'),
+    changesList, archiveView ? archivePagination : null, form, decision);
   poll(async () => {
     try { await refresh(); }
     catch (e) {
@@ -2974,7 +3280,7 @@ function deviceExportFile(file) {
 }
 
 page('vault', 'Vault', root => {
-  const selectedRequest = Number(location.hash.match(/^#vault\/(\d+)$/)?.[1]) || null;
+  const selectedRequest = location.hash.match(/^#vault\/(\d+)$/)?.[1];
   const missionId = location.hash.match(/^#vault\/mission\/(NX-\d{4,6})$/)?.[1];
   const openEntry = location.hash === '#vault/entry';
   const draftTarget = openEntry ? missionDraft()?.target?.trim() || '' : '';
@@ -2986,6 +3292,7 @@ page('vault', 'Vault', root => {
   const list = h('div', { class: 'col', 'aria-live': 'polite' });
   const approvals = h('div', { class: 'col', 'aria-live': 'polite' });
   const exportDialog = h('dialog');
+  const approvalDialog = h('dialog');
   const promptStatus = h('p', { class: 'mute', role: 'status', hidden: true });
   const open = h('button', { type: 'submit', class: 'btn pri', disabled: Boolean(missionId) }, 'Open Windows credential dialog');
   const field = (input, label) => h('label', { class: 'col' }, label, input);
@@ -3060,40 +3367,68 @@ page('vault', 'Vault', root => {
       h('div', { class: 'row' }, submit, cancel)));
     exportDialog.showModal();
   }
-  async function refreshApprovals() {
-    const data = await api('/ops?status=all');
-    const requests = [];
-    for (const row of data.issues) {
-      if (selectedRequest && row.id !== selectedRequest) continue;
-      if (row.kind !== 'suggestion' || !/^Vault approval [g-z]{12}$/.test(row.summary)) continue;
-      let detail;
-      try { detail = JSON.parse(row.detail); } catch { continue; }
-      if (!detail || typeof detail.service !== 'string' || typeof detail.purpose !== 'string') continue;
-      const mission = /^NX-[0-9]{4,6}$/.test(detail.mission) ? detail.mission : '';
-      requests.push({ ...row, service: detail.service, purpose: detail.purpose, mission });
-    }
-    requests.sort((a, b) => Number(b.status === 'open') - Number(a.status === 'open') || b.first_at - a.first_at);
-    const states = { open: 'Awaiting approval', fixed: 'Approved', ignored: 'Declined' };
-    function decide(request, status, confirmation, requester) {
-      return async event => {
-        if (!confirm(confirmation + ' ' + requester + '’s request for ' + request.service + '?')) return;
-        await act(event.currentTarget, async () => {
-          await api('/ops/status', { id: request.id, status,
-            note: status === 'fixed' ? 'Operator approved the request for manual sign-in or an approved export.' : 'Operator declined the access request.' });
+  const states = { pending: 'Awaiting approval', approved: 'Approved', declined: 'Declined' };
+  let pages = [null], requestVersion = 0;
+  const approvalFilter = h('select', { 'aria-label': 'Vault request status', onchange: () => {
+    pages = [null];
+    refreshApprovals().catch(fail);
+  } }, ...Object.entries({ ...states, all: 'All statuses' })
+    .map(([value, label]) => h('option', { value }, label)));
+  const approvalPages = h('div', { class: 'row' });
+  const approvalSetup = h('p', { class: 'mute', hidden: true },
+    'Vault approvals are disabled. Ask the Nexora server administrator to configure the operator access token.');
+
+  function decide(request, status, requester) {
+    const label = status === 'approved' ? 'Approve' : 'Decline';
+    const token = h('input', { type: 'password', maxlength: 1024, required: true, autocomplete: 'off' });
+    const submit = h('button', { type: 'submit', class: 'btn pri' }, label);
+    approvalDialog.replaceChildren(h('h2', {}, label + ' Vault request #' + request.id),
+      h('p', {}, 'Service ' + request.service + ' · For ' + requester),
+      h('p', {}, request.purpose),
+      request.mission ? h('p', {}, 'Mission ' + request.mission) : null,
+      h('form', { class: 'col', onsubmit: event => {
+        event.preventDefault();
+        act(submit, async () => {
+          const decision = api('/vault/approvals/decision', { id: request.id, status, operator_token: token.value });
+          token.value = '';
+          await decision;
+          approvalDialog.close();
           await refreshApprovals();
         });
-      };
-    }
+      } }, field(token, 'Operator access token'), h('div', { class: 'row' }, submit,
+        h('button', { type: 'button', class: 'btn', onclick: () => approvalDialog.close() }, 'Cancel'))));
+    approvalDialog.onclose = () => { token.value = ''; };
+    approvalDialog.showModal();
+  }
+
+  async function refreshApprovals() {
+    const version = ++requestVersion;
+    const cursor = pages.at(-1);
+    const query = selectedRequest ? 'id=' + selectedRequest :
+      'status=' + approvalFilter.value + (cursor ? '&after=' + cursor : '');
+    const data = await api('/vault/approvals?' + query);
+    if (version !== requestVersion) return;
+    const requests = selectedRequest ? [data.request] : data.requests;
+    approvalSetup.hidden = data.decisions_configured;
+    approvalPages.replaceChildren(
+      h('button', { class: 'btn', disabled: pages.length === 1, onclick: () => {
+        pages.pop();
+        refreshApprovals().catch(fail);
+      } }, 'Previous'),
+      h('button', { class: 'btn', disabled: !data.next, onclick: () => {
+        pages.push(data.next);
+        refreshApprovals().catch(fail);
+      } }, 'Next'));
     approvals.replaceChildren(...(requests.length ? requests.map(request => {
       const requester = request.agent === 'operator' ? 'Operator' : agentBy(request.agent)?.name || request.agent;
       return h('div', { class: 'card col' }, h('div', { class: 'row' }, h('strong', {}, request.service), h('div', { class: 'sp' }),
-        pill(request.status === 'open' ? 'pending' : request.status === 'fixed' ? 'ok' : 'failed', states[request.status])),
+        pill(request.status === 'pending' ? 'pending' : request.status === 'approved' ? 'ok' : 'failed', states[request.status])),
         h('div', {}, request.purpose),
-        h('div', { class: 'mute' }, (request.mission ? request.mission + ' · For ' : 'Requested by ') + requester + ' · Request ' + request.id),
-        request.status === 'open' ? h('div', { class: 'row' },
-          h('button', { class: 'btn pri', onclick: decide(request, 'fixed', 'Approve', requester) }, 'Approve'),
-          h('button', { class: 'btn', onclick: decide(request, 'ignored', 'Decline', requester) }, 'Decline')) :
-          request.status === 'fixed' ? h('button', { class: 'btn',
+        h('div', { class: 'mute' }, (request.mission ? request.mission + ' · ' : '') + 'For ' + requester + ' · Request ' + request.id),
+        request.status === 'pending' ? h('div', { class: 'row' },
+          h('button', { class: 'btn pri', disabled: !data.decisions_configured, onclick: () => decide(request, 'approved', requester) }, 'Approve'),
+          h('button', { class: 'btn', disabled: !data.decisions_configured, onclick: () => decide(request, 'declined', requester) }, 'Decline')) :
+          request.status === 'approved' ? h('button', { class: 'btn',
             onclick: () => reviewExport(request).catch(fail) }, 'Review device export') : null);
     })
       : [empty(selectedRequest ? 'Vault request #' + selectedRequest + ' was not found for this company.' : 'No agent approval requests')]));
@@ -3128,7 +3463,7 @@ page('vault', 'Vault', root => {
       const current = existing.value;
       const approval = missionInfo.approval;
       missionApproval.replaceChildren(...(approval ? [h('a', { href: '#vault/' + approval.id },
-        'Vault request #' + approval.id + ' · ' + ({ open: 'Awaiting approval', fixed: 'Approved', ignored: 'Declined' }[approval.status] || approval.status))] : []));
+        'Vault request #' + approval.id + ' · ' + (states[approval.status] || approval.status))] : []));
       existing.replaceChildren(h('option', { value: '' }, missionInfo.entries.length ? 'Choose a saved entry' : 'No matching ready entries'),
         ...missionInfo.entries.map(entry => h('option', { value: entry.id }, entry.target + ' · ' + fmtDur(entry.expires_in) + ' left')));
       if (missionInfo.entries.some(entry => entry.id === current)) existing.value = current;
@@ -3190,7 +3525,7 @@ page('vault', 'Vault', root => {
     h('div', { class: 'row' }, h('h2', {}, selectedRequest ? 'Agent approval #' + selectedRequest : 'Agent approvals'),
       selectedRequest ? h('a', { href: '#vault' }, 'All Vault requests') : null),
     h('p', { class: 'mute' }, 'Approval records your decision for a manual sign-in or approved export. Agents receive the decision. Credentials remain in Vault.'),
-    approvals);
+    approvalSetup, selectedRequest ? null : approvalFilter, approvals, selectedRequest ? null : approvalPages);
   root.append(h('div', { class: 'row' }, h('h1', {}, missionId ? 'Vault credentials · ' + missionId : 'Vault'),
     h('div', { class: 'sp' }), missionId ? back : returnToMissionDraft(),
     missionId ? null : openEntry ? h('a', { href: '#vault' }, 'All Vault requests') :
@@ -3198,7 +3533,7 @@ page('vault', 'Vault', root => {
   if (missionId) {
     root.append(missionPicker, form);
   } else {
-    root.append(openEntry ? form : approvalsSection, openEntry ? approvalsSection : form, list, exportDialog);
+    root.append(openEntry ? form : approvalsSection, openEntry ? approvalsSection : form, list, exportDialog, approvalDialog);
     refreshApprovals().catch(fail);
     poll(refreshApprovals, 5000);
   }
@@ -3326,8 +3661,10 @@ function renderNav(currentId) {
 function route() {
   cleanups.forEach(f => { try { f(); } catch (e) { } }); cleanups = [];
   const hash = location.hash.slice(1);
-  const id = hash === 'missions/draft' ? 'missions' : /^flow\/NX-\d{4,6}$/.test(hash) ? 'flow' : hash === 'vault/entry' ? 'vault' :
-    /^vault\/mission\/NX-\d{4,6}$/.test(hash) ? 'vault' : hash.match(/^(vault|changes)\/\d+$/)?.[1] || hash || 'cockpit';
+  const id = /^missions\/(draft|archive|NX-\d{4,6}\/directory)$/.test(hash) ? 'missions' : hash === 'changes/archive' ? 'changes' :
+    /^flow\/NX-\d{4,6}$/.test(hash) ? 'flow' : hash === 'vault/entry' ? 'vault' :
+    /^vault\/mission\/NX-\d{4,6}$/.test(hash) ? 'vault' : /^schedule\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(hash) ? 'schedule' :
+    hash.match(/^(vault|changes)\/\d+$/)?.[1] || hash || 'cockpit';
   const p = visible().find(x => x.id === id) || PAGES[0];
   renderNav(p.id);
   const main = $('#main'); main.replaceChildren(); document.title = p.label + ' · SOCOMEC';

@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Switch Inventory</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      background: #111822;
+      color: #eef4fb;
+      font: 15px/1.5 system-ui, sans-serif;
+      --muted: #acbacb;
+      --line: #354659;
+      --accent: #9edee8;
+    }
+    body { margin: 0; padding: clamp(10px, 3vw, 32px); }
+    main {
+      background: #182331;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      margin: auto;
+      max-width: 1100px;
+      padding: clamp(12px, 2vw, 22px);
+    }
+    h1, h2, h3, p { margin: 0 0 8px; }
+    h1 { font-size: clamp(1.6rem, 3vw, 2.2rem); letter-spacing: -.025em; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .overview {
+      display: grid;
+      align-items: start;
+      grid-template-columns: minmax(0, 1.8fr) minmax(250px, 1fr);
+      gap: 16px;
+      margin: 16px 0;
+    }
+    .filters, .controllers, #report {
+      background: #1d2a39;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: clamp(12px, 2vw, 18px);
+    }
+    .overview[hidden] { display: none; }
+    .inventory-column { display: grid; gap: 12px; min-width: 0; }
+    .filters { display: grid; gap: 14px; }
+    label { display: grid; gap: 5px; min-width: 0; font-weight: 600; }
+    select, button {
+      background: #14202c;
+      border: 1px solid #657a90;
+      border-radius: 6px;
+      color: inherit;
+      font: inherit;
+      padding: 6px 8px;
+    }
+    select { min-width: 0; width: 100%; min-height: 40px; font-weight: 400; }
+    .controllers h2 { font-size: 1rem; }
+    .controller-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 8px; }
+    .controller {
+      background: #14202c;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      color: var(--accent);
+      display: grid;
+      gap: 2px;
+      padding: 8px 10px;
+      text-decoration: none;
+    }
+    .controller:hover { border-color: var(--accent); }
+    .controller strong { color: #eef4fb; }
+    .controller span { font-family: ui-monospace, Consolas, monospace; text-decoration: underline; }
+    @media (max-width: 620px) { .overview { grid-template-columns: 1fr; } }
+    .metadata { color: var(--muted); }
+    .ports {
+      display: grid;
+      gap: 6px;
+      grid-template-columns: repeat(auto-fill, minmax(86px, 1fr));
+      padding: 3px;
+    }
+    .port { border-top-width: 3px; cursor: pointer; min-height: 44px; text-align: left; }
+    .port small { color: var(--muted); display: block; }
+    .port strong, pre { font-family: ui-monospace, Consolas, monospace; }
+    .port[data-state="up"] { border-top-color: #4cc38a; }
+    .port[data-state="down"] { border-top-color: #e8b23a; }
+    .port[aria-pressed="true"] { background: #111822; border-color: var(--accent); }
+    .details { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; }
+    pre { background: #111822; border-radius: 6px; margin: 0; overflow: auto; padding: 10px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Switch inventory</h1>
+  <div class="overview" id="overview" hidden>
+    <div class="inventory-column">
+      <div class="filters">
+        <label>Location <select id="location-picker"></select></label>
+        <label>Switch <select id="switch-picker"></select></label>
+      </div>
+      <section id="report" aria-label="Switch report"><p>No saved switch reports are available.</p></section>
+    </div>
+    <section class="controllers" aria-labelledby="controllers-title">
+      <h2 id="controllers-title">Wi-Fi controllers</h2>
+      <div id="controller-list" class="controller-list" aria-live="polite"></div>
+    </section>
+  </div>
+</main>
+<script>
+(() => {
+  const snapshot = /* SWITCH_SNAPSHOT */ null;
+  const picker = document.getElementById('switch-picker');
+  const locations = document.getElementById('location-picker');
+  const panel = document.getElementById('report');
+  const controllerList = document.getElementById('controller-list');
+  const labels = { up: 'Up', down: 'No link', disabled: 'Disabled', unknown: 'Status unknown' };
+  const switches = snapshot?.switches || [];
+  const controllerSites = snapshot?.controllerSites || [];
+  const siteFor = device => device.site?.trim() || '';
+  const siteKey = site => site.toLowerCase().replace(/[\s_-]+/g, ' ').trim();
+  const siteLabels = new Map(controllerSites.map(({ site }) => [siteKey(site), site]));
+  for (const switchDevice of switches) {
+    const site = siteFor(switchDevice);
+    if (site && !siteLabels.has(siteKey(site))) siteLabels.set(siteKey(site), site);
+  }
+
+  function element(tag, text = '', className = '') {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    node.className = className;
+    return node;
+  }
+
+  function showSwitch(device) {
+    if (!device) {
+      panel.replaceChildren(element('p', 'No saved switch reports are available for this location.'));
+      return;
+    }
+    const site = siteLabels.get(siteKey(siteFor(device))) || 'No location assigned';
+    const identity = [device.ip, device.model || 'Model unavailable', site].join(' · ');
+    const timestamp = typeof device.collectedAt === 'number'
+      ? 'Report collected ' + new Date(device.collectedAt * 1000).toLocaleString()
+      : 'Collection time unavailable';
+    panel.replaceChildren(element('h2', device.name), element('p', identity, 'metadata'),
+      element('p', timestamp, 'metadata'));
+    if (!device.ports.length) {
+      panel.append(element('p', 'This report did not contain physical ports.'));
+      return;
+    }
+
+    const grid = element('div', '', 'ports');
+    grid.setAttribute('role', 'group');
+    grid.setAttribute('aria-label', 'Switch ports');
+    const details = element('section', 'Select a port to view its saved configuration.', 'details');
+    details.setAttribute('aria-live', 'polite');
+    let selected;
+    for (const port of device.ports) {
+      const label = labels[port.state] || labels.unknown;
+      const button = element('button', '', 'port');
+      button.type = 'button';
+      button.dataset.state = port.state;
+      button.setAttribute('aria-pressed', 'false');
+      button.append(element('strong', port.name), element('small', label));
+      button.addEventListener('click', () => {
+        selected?.setAttribute('aria-pressed', 'false');
+        selected = button;
+        button.setAttribute('aria-pressed', 'true');
+        const settings = [label, port.mode, port.vlan ? 'VLAN ' + port.vlan : 'VLAN unavailable'];
+        const config = port.configuration
+          ? element('pre', port.configuration)
+          : element('p', 'This report did not include a configuration for this port.');
+        if (port.configuration) config.tabIndex = 0;
+        details.replaceChildren(element('h3', 'Port ' + port.name),
+          element('p', settings.filter(Boolean).join(' · ')), config);
+      });
+      grid.append(button);
+    }
+    panel.append(element('h3', 'Port map'), grid, details);
+  }
+
+  function option(text, value) {
+    const node = element('option', text);
+    node.value = value;
+    return node;
+  }
+
+  function updateSwitchPicker() {
+    const previous = picker.value;
+    const location = locations.value;
+    const matches = switches.filter(device => !location || location === 'site:' + siteKey(siteFor(device)));
+    const options = matches.map(device => option(
+      device.name === device.ip ? device.name : device.name + ' · ' + device.ip, device.ip));
+    picker.replaceChildren(...(options.length ? options : [option('No switches with saved reports', '')]));
+    picker.disabled = !options.length;
+    if (matches.some(device => device.ip === previous)) picker.value = previous;
+    showSwitch(matches.find(device => device.ip === picker.value));
+    updateControllers(location);
+  }
+
+  function updateControllers(location) {
+    const links = controllerSites.filter(({ site }) => !location || location === 'site:' + siteKey(site))
+      .flatMap(({ site, ips }) => ips.map(ip => {
+        const link = element('a', '', 'controller');
+        link.href = 'https://' + ip + '/';
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.setAttribute('aria-label', 'Open ' + site + ' Wi-Fi controller at ' + ip + ' in a new tab');
+        link.append(element('strong', site), element('span', ip));
+        return link;
+      }));
+    controllerList.replaceChildren(...(links.length ? links : [
+      element('p', 'No Wi-Fi controller is listed for this location.', 'metadata'),
+    ]));
+  }
+
+  locations.append(option('All locations', ''));
+  for (const [key, site] of [...siteLabels].sort((a, b) => a[1].localeCompare(b[1], undefined, { numeric: true }))) {
+    locations.append(option(site, 'site:' + key));
+  }
+  if (switches.some(device => !siteFor(device))) locations.append(option('No location assigned', 'site:'));
+  locations.addEventListener('change', updateSwitchPicker);
+  picker.addEventListener('change', () => showSwitch(switches.find(device => device.ip === picker.value)));
+  document.getElementById('overview').hidden = false;
+  updateSwitchPicker();
+})();
+</script>
+</body>
+</html>

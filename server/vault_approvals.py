@@ -3,14 +3,12 @@ import argparse
 import json
 import os
 import re
-import secrets
 import sys
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-SUMMARY = re.compile(r"Vault approval [g-z]{12}")
-STATUSES = {"open": "pending", "fixed": "approved", "ignored": "declined"}
+MISSION_ID = re.compile(r"(?<![\w-])NX-[0-9]{4,6}(?![\w-])", re.I)
 
 
 def api(company, route, payload=None):
@@ -36,7 +34,7 @@ def describe(value, label, limit):
     return value
 
 
-def submit(company, agent, service, purpose):
+def submit(company, agent, service, purpose, mission=None):
     service = describe(service, "the service", 100)
     purpose = describe(purpose, "the activity", 240)
     roster = api(company, "/agents")["agents"]
@@ -45,20 +43,20 @@ def submit(company, agent, service, purpose):
     }), None)
     if not match:
         raise ValueError("Use an agent code or profile from this company's Fleet")
-    # The existing Review store normalizes digits and hashes when deduplicating.
-    reference = "".join(secrets.choice("ghjklmnpqrstvwxyz") for _ in range(12))
-    details = json.dumps({"service": service, "purpose": purpose}, ensure_ascii=False)
-    result = api(company, "/ops/add", {"agent": match["code"], "kind": "suggestion",
-                 "summary": "Vault approval " + reference, "detail": details})
-    return {"id": result["id"], "status": "pending"}
+    if mission is None:
+        references = {mid.upper() for mid in MISSION_ID.findall(purpose)}
+        if len(references) > 1:
+            raise ValueError("Use --mission to select the mission for this request")
+        mission = next(iter(references), "")
+    result = api(company, "/vault/approvals/request", {
+        "agent": match["code"], "service": service, "purpose": purpose, "mission": mission,
+    })
+    return {"id": result["id"], "status": result["status"]}
 
 
 def check(company, request_id):
-    result = api(company, "/ops?status=all")
-    for row in result["issues"]:
-        if row["id"] == request_id and SUMMARY.fullmatch(row["summary"]):
-            return {"id": request_id, "status": STATUSES.get(row["status"], "pending")}
-    raise ValueError("Vault approval request is not in this company's recent queue")
+    row = api(company, f"/vault/approvals?id={request_id}")["request"]
+    return {"id": row["id"], "status": row["status"]}
 
 
 def main():
@@ -69,11 +67,13 @@ def main():
     request.add_argument("--agent", required=True, help="Your Fleet code or profile")
     request.add_argument("--service", required=True)
     request.add_argument("--purpose", required=True)
+    request.add_argument("--mission", help="Mission ID for a mission-specific request")
     status = commands.add_parser("status", help="Check the operator's decision")
     status.add_argument("id", type=int)
     args = parser.parse_args()
     try:
-        result = submit(args.company, args.agent, args.service, args.purpose) if args.operation == "request" else check(args.company, args.id)
+        result = (submit(args.company, args.agent, args.service, args.purpose, args.mission)
+                  if args.operation == "request" else check(args.company, args.id))
     except HTTPError as exc:
         print(f"SOCOMEC returned HTTP {exc.code}", file=sys.stderr)
         return 1

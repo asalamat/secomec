@@ -24,6 +24,7 @@ COMMAND_FAILURE = re.compile(r"invalid input|permission denied|not authorized|au
 PORT_HEADER = re.compile(r"^\s*(?:Port|Interface)\s+.*\b(?:Status|Link)\b", re.I)
 ANSI_ESCAPE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 CLI_PROMPT = re.compile(rb"(?:^|[\r\n])[^\r\n]{1,160}[>#]\s*$")
+LEGACY_HP_WELCOME = re.compile(rb"(?:^|[\r\n])[ \t]*Press any key to continue[ .!\t\r\n]*$", re.I)
 
 
 class SwitchError(RuntimeError):
@@ -70,13 +71,31 @@ def key_fingerprint(key):
     return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
 
 
-def inspect_host_key(target):
+def _legacy_transport_factory(paramiko):
+    """Build a Paramiko transport that offers the narrow SHA-1 legacy fallback."""
+    def factory(sock, **kwargs):
+        transport = paramiko.Transport(sock, **kwargs)
+        options = transport.get_security_options()
+        try:
+            kex = tuple(options.kex)
+            key_types = tuple(options.key_types)
+            options.kex = kex if "diffie-hellman-group14-sha1" in kex else kex + ("diffie-hellman-group14-sha1",)
+            options.key_types = key_types if "ssh-rsa" in key_types else key_types + ("ssh-rsa",)
+        except (TypeError, ValueError) as exc:
+            transport.close()
+            raise SwitchError("Legacy SSH requires Paramiko 4.x. Install the SSH dependency from requirements-ssh.txt and restart SOCOMEC.") from exc
+        return transport
+    return factory
+
+
+def inspect_host_key(target, *, legacy_ssh=False):
     """Read the presented public key, with no credentials and no trust decision."""
     import paramiko
 
     try:
         with socket.create_connection((target, 22), timeout=8) as peer:
-            with paramiko.Transport(peer) as transport:
+            transport_factory = _legacy_transport_factory(paramiko) if legacy_ssh else paramiko.Transport
+            with transport_factory(peer) as transport:
                 transport.start_client(timeout=8)
                 return transport.get_remote_server_key()
     except paramiko.ssh_exception.IncompatiblePeer as exc:
@@ -86,7 +105,7 @@ def inspect_host_key(target):
 
 
 @contextmanager
-def connect(username, password, *, target=SWITCH, handshake_only=False, host_key=None):
+def connect(username, password, *, target=SWITCH, handshake_only=False, host_key=None, legacy_ssh=False):
     try:
         import paramiko
     except ImportError as exc:
@@ -109,7 +128,8 @@ def connect(username, password, *, target=SWITCH, handshake_only=False, host_key
         try:
             client.connect(target, username=username, password=password, allow_agent=False, look_for_keys=False,
                            timeout=8, banner_timeout=8, auth_timeout=8,
-                           auth_strategy=_HandshakeOnly() if handshake_only else None)
+                           auth_strategy=_HandshakeOnly() if handshake_only else None,
+                           transport_factory=_legacy_transport_factory(paramiko) if legacy_ssh else None)
         except paramiko.BadHostKeyException as exc:
             raise SwitchError("The switch SSH host key did not match the trusted key.") from exc
         except paramiko.AuthenticationException as exc:
@@ -128,13 +148,13 @@ def connect(username, password, *, target=SWITCH, handshake_only=False, host_key
             raise SwitchError("SSH sign-in succeeded, but the switch could not complete an approved command session.") from exc
 
 
-def verify_handshake(target, *, host_key=None):
+def verify_handshake(target, *, host_key=None, legacy_ssh=False):
     """Verify transport compatibility and the pinned host key without credentials."""
-    with connect(None, None, target=target, handshake_only=True, host_key=host_key):
+    with connect(None, None, target=target, handshake_only=True, host_key=host_key, legacy_ssh=legacy_ssh):
         pass
 
 
-def command_output(client, command, *, shell=False, max_bytes=100_000):
+def command_output(client, command, *, shell=False, max_bytes=100_000, legacy_hp_welcome=False):
     with client.get_transport().open_session(timeout=8) as channel:
         channel.settimeout(8)
         channel.set_combine_stderr(True)
@@ -142,7 +162,8 @@ def command_output(client, command, *, shell=False, max_bytes=100_000):
             channel.get_pty(term="vt100", width=512, height=128)
             channel.invoke_shell()
             deadline = time.monotonic() + 18
-            output = bytearray(_read_cli_prompt(channel, max_bytes=max_bytes, deadline=deadline))
+            output = bytearray(_read_cli_prompt(channel, max_bytes=max_bytes, deadline=deadline,
+                                                legacy_hp_welcome=legacy_hp_welcome))
             for line in command.splitlines():
                 channel.sendall(line.encode("ascii") + b"\n")
                 output.extend(_read_cli_prompt(channel, max_bytes=max_bytes - len(output), deadline=deadline))
@@ -175,8 +196,8 @@ def _has_cli_prompt(output):
     return bool(CLI_PROMPT.search(clean))
 
 
-def _read_cli_prompt(channel, *, max_bytes, deadline=None):
-    """Read through an AOS-CX CLI prompt before sending or verifying commands."""
+def _read_cli_prompt(channel, *, max_bytes, deadline=None, legacy_hp_welcome=False):
+    """Read through the CLI prompt before sending or verifying commands."""
     output = bytearray()
     deadline = deadline or time.monotonic() + 18
     while time.monotonic() < deadline:
@@ -187,6 +208,9 @@ def _read_cli_prompt(channel, *, max_bytes, deadline=None):
                 raise SwitchError("The switch response exceeded the allowed size.")
             if _has_cli_prompt(output):
                 return bytes(output)
+            if legacy_hp_welcome and LEGACY_HP_WELCOME.search(ANSI_ESCAPE.sub(b"", output)):
+                channel.sendall(b"\n")
+                legacy_hp_welcome = False
         elif channel.exit_status_ready():
             if channel.recv_exit_status() not in (0, -1):
                 raise SwitchError("The switch reported an error before returning its CLI prompt.")
@@ -194,6 +218,23 @@ def _read_cli_prompt(channel, *, max_bytes, deadline=None):
         else:
             time.sleep(0.03)
     raise SwitchError("The switch did not return its CLI prompt in time.")
+
+
+@contextmanager
+def legacy_hp_cli(client):
+    """Keep the Legacy HP report commands in one terminal session."""
+    with client.get_transport().open_session(timeout=8) as channel:
+        channel.settimeout(8)
+        channel.set_combine_stderr(True)
+        channel.get_pty(term="vt100", width=160, height=48)
+        channel.invoke_shell()
+        _read_cli_prompt(channel, max_bytes=32_000, legacy_hp_welcome=True)
+
+        def read(command, *, max_bytes=100_000):
+            channel.sendall(command.encode("ascii") + b"\r")
+            return _read_cli_prompt(channel, max_bytes=max_bytes).decode("utf-8", "replace")
+
+        yield read
 
 
 def save_running_config(client):

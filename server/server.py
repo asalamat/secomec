@@ -404,6 +404,8 @@ def main():
             sys.exit("Port must be a number, got %r" % sys.argv[1])
 
     sys.path.insert(0, str(HERE))  # modules import each other by bare name
+    import ops  # consume the operator token before modules can launch workers
+
     if AUTH_ON:
         auth_token()  # create the token file now, not on the first request
     _load_modules()

@@ -23,6 +23,9 @@ data/docs-deleted/*
 data/archive/*
 data/file-backups/*
 data/runs/*
+data/switch-controllers.local.json
+server/soc_grp_directory.local.json
+/Brampton switch latency *.docx
 
 # keep the (empty) folders in a fresh clone
 !data/.gitkeep

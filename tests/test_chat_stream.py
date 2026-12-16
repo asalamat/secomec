@@ -30,6 +30,13 @@ class FakeProcess:
 
 
 class ChatStreamTests(unittest.TestCase):
+    def test_uses_gateway_default_source_and_keeps_named_conversation(self):
+        with patch.object(chat, "hermes_bin", return_value="hermes"):
+            command = chat._cmd("research", "nexora-re")
+
+        self.assertEqual(command, ["hermes", "-p", "research", "chat", "--query-file", "-", "-Q",
+                                   "-c", "nexora-re", "--create-if-missing"])
+
     def test_streams_text_deltas_and_persists_final_answer(self):
         lines = [
             {"type": "system", "subtype": "init"},

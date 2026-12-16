@@ -255,6 +255,50 @@ def register(route, ApiError):
                 audit(db, "edit", {"id": switch_id})
         return {"id": switch_id}
 
+    @route("POST", "/api/switches/remove")
+    def remove_devices(req, query, body):
+        # This is destructive to the inventory record and its device bindings,
+        # so accept it only from the same local dashboard origin.
+        import device_reports
+        device_reports._require_local_dashboard(req, ApiError)
+        devices = body.get("devices")
+        if not isinstance(devices, list):
+            devices = []
+        ids = [item.get("id") for item in devices if isinstance(item, dict)]
+        if (body.get("confirmed") is not True or not devices or len(devices) > 500
+                or len(ids) != len(devices) or any(type(value) is not int or not 0 < value < 2**63 for value in ids)
+                or any(not isinstance(item.get("ip"), str) or not 1 <= len(item["ip"]) <= 45 for item in devices)
+                or len(set(ids)) != len(ids)):
+            raise ApiError(400, "Confirm removal of one or more valid selected devices.")
+        store.ensure(SCHEMA, "switch_inventory")
+        device_reports._ensure()
+        db = store.con()
+        marks = ",".join("?" for _ in ids)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(f"SELECT id,ip FROM network_switches WHERE id IN ({marks})", tuple(ids)).fetchall()
+            if len(rows) != len(ids):
+                raise ApiError(409, "One or more devices changed or were already removed. Reload the inventory.")
+            expected = {item["id"]: item["ip"] for item in devices}
+            if any(expected[row["id"]] != row["ip"] for row in rows):
+                raise ApiError(409, "One or more device addresses changed. Reload the inventory and select them again.")
+            active = db.execute(
+                "SELECT 1 FROM device_report_batch_items r LEFT JOIN missions m ON m.id=r.mission_id "
+                f"WHERE r.device_id IN ({marks}) AND (r.status IN ('queued','checking') OR m.status='running') LIMIT 1",
+                tuple(ids)).fetchone()
+            if active:
+                raise ApiError(409, "A report is running or queued for a selected device. Wait for it to finish before removing the device.")
+            for row in rows:
+                db.execute("DELETE FROM device_vault_links WHERE device_id=?", (row["id"],))
+                db.execute("DELETE FROM device_ssh_host_keys WHERE device_id=?", (row["id"],))
+                # Mission reports remain in the Changes history; drop their
+                # inventory pointer so its foreign key does not block removal.
+                db.execute("DELETE FROM device_read_runs WHERE device_id=?", (row["id"],))
+                db.execute("DELETE FROM network_inventory_observations WHERE ip=?", (row["ip"],))
+                db.execute("DELETE FROM network_switches WHERE id=?", (row["id"],))
+            audit(db, "remove", {"ids": sorted(ids), "count": len(ids)})
+        return {"removed": len(ids)}
+
     @route("POST", "/api/switches/import")
     def import_csv(req, query, body):
         source = body.get("csv")

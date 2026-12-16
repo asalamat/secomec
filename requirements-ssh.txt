@@ -1,1 +1,5 @@
-paramiko>=4,<6
+# Paramiko 5 removes SHA-1 based KEX and ssh-rsa signatures, which a few
+# inventory-marked legacy HP switches still require. Keep the compatibility
+# code available while offering these algorithms only on explicitly opted-in
+# devices.
+paramiko>=4,<5

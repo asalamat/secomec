@@ -16,13 +16,20 @@ from urllib.parse import quote
 import company
 import knowledge
 import roster
+import soc_grp_directory
 import store
 import vault
 
-SOURCE = "nexora"  # the literal tag history is filtered on; any other string returns nothing, silently
+SOURCE = "nexora"  # Stored with dashboard messages for history and activity.
 MAX_TEXT = 6000
 TIMEOUT_S = 300
 FILE_DIR = store.DATA / "chat-files"
+
+
+def _directory_context():
+    return soc_grp_directory.POLICY + "\n\n" if company.current_slug() == company.MAIN else ""
+
+
 MAX_FILE, MAX_TOTAL, MAX_FILES = 8 * 1024 * 1024, 16 * 1024 * 1024, 4
 IMAGE_EXT = {"png", "jpg", "jpeg", "gif", "webp", "bmp"}
 ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -89,7 +96,9 @@ def _cmd(profile, conv, image=None):
         cmd += ["-p", profile]  # before the chat verb; the default profile takes no -p
     # The text goes over stdin (--query-file -), not as -q: a message that starts
     # with "-" is otherwise read by argparse as a flag, and argv shows up in ps.
-    cmd += ["chat", "--query-file", "-", "-Q", "--source", SOURCE, "-c", conv, "--create-if-missing"]
+    # Let Hermes choose a source supported by its installed gateway. The
+    # conversation title identifies the dashboard session across turns.
+    cmd += ["chat", "--query-file", "-", "-Q", "-c", conv, "--create-if-missing"]
     if image:
         cmd += ["--image", image]
     return cmd
@@ -304,7 +313,7 @@ def _save_files(files, ApiError):
 
 
 def register(route, ApiError):
-    from server import Raw, Stream
+    from server import AUTH_ON, Raw, Stream
     store.ensure(_SCHEMA, "chat")
 
     def agent_of(code):
@@ -315,14 +324,32 @@ def register(route, ApiError):
             raise ApiError(404, "No such agent: " + code)
         return ag
 
+    def directory_reply(req, request, code):
+        host = req.headers.get("Host", "").lower()
+        port = req.server.server_port
+        authorized = (AUTH_ON and company.current_slug() == company.MAIN
+                      and host in (f"127.0.0.1:{port}", f"localhost:{port}")
+                      and req.headers.get("Origin", "").lower() == f"http://{host}")
+        return {"reply": soc_grp_directory.answer(request, authorized=authorized),
+                "agent": code, "ms": 0, "transient": True}
+
+    def directory_stream(req, request, code):
+        yield _sse("status", {"message": "Checking live Active Directory…"})
+        result = directory_reply(req, request, code)
+        yield _sse("text", {"delta": result["reply"]})
+        yield _sse("done", result)
+
     @route("POST", "/api/chat")
     def chat(req, query, body):
         ag = agent_of(body.get("agent"))
         text = body.get("text")
         if not isinstance(text, str) or (not text.strip() and not body.get("files")):
             raise ApiError(400, "text is required")
+        if company.current_slug() == company.MAIN:
+            if directory_request := soc_grp_directory.directory_request(text):
+                return directory_reply(req, directory_request, ag["code"])
         kept, dropped, image = _save_files(body.get("files"), ApiError)
-        prompt = vault.customer_context(text, ag["code"]) + knowledge.context(text) + text[:MAX_TEXT]
+        prompt = _directory_context() + vault.customer_context(text, ag["code"]) + knowledge.context(text) + text[:MAX_TEXT]
         extra = [k for k in kept if k["_path"] != image]
         if extra:
             prompt += "\n\nAttached files (open them with your file tools):\n" + "\n".join(
@@ -352,8 +379,11 @@ def register(route, ApiError):
         text = body.get("text")
         if not isinstance(text, str) or (not text.strip() and not body.get("files")):
             raise ApiError(400, "text is required")
+        if company.current_slug() == company.MAIN:
+            if directory_request := soc_grp_directory.directory_request(text):
+                return Stream(directory_stream(req, directory_request, ag["code"]))
         kept, dropped, image = _save_files(body.get("files"), ApiError)
-        prompt = vault.customer_context(text, ag["code"]) + knowledge.context(text) + text[:MAX_TEXT]
+        prompt = _directory_context() + vault.customer_context(text, ag["code"]) + knowledge.context(text) + text[:MAX_TEXT]
         extra = [item for item in kept if item["_path"] != image]
         if extra:
             prompt += "\n\nAttached files (open them with your file tools):\n" + "\n".join(
